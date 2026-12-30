@@ -1,0 +1,73 @@
+"""Compose the local JSON CLI. Host calls are always the caller's responsibility."""
+import argparse
+from contextlib import closing
+import json
+from pathlib import Path
+import sqlite3
+import sys
+
+from . import operator_commands, task_commands, workflow, workflow_commands
+from .privacy import redact, safe_json
+from .registry import Registry, default_home, validate_profile
+
+
+class Parser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, allow_abbrev=False, **kwargs)
+
+    def error(self, message):
+        raise ValueError(message)
+
+
+def parser():
+    root = Parser(prog="python3 -m pipeline", description="Local T3 pipeline registry and evidence")
+    root.add_argument("--home", type=Path, help="Dedicated product directory outside project checkouts")
+    root.add_argument("--profile", default="personal")
+    commands = root.add_subparsers(dest="command", required=True)
+    task_commands.register(commands, discover=operator_commands.discover)
+    workflow_commands.register(commands)
+    operator_commands.register(commands)
+    return root
+
+
+def execute(args):
+    if args.command == "new" and args.mode not in workflow.ORDERS:
+        raise ValueError("unsupported workflow mode")
+    validate_profile(args.profile)
+    target = args.home or default_home()
+    home = target.expanduser().resolve()
+    if any((folder / ".git").exists() for folder in (home, *home.parents)):
+        raise ValueError("registry home must be outside Git checkouts")
+    if args.command in ("new", "import", "bind") or getattr(args, "action", None) == "record":
+        path = args.path.expanduser().resolve()
+        if home.is_relative_to(path) or path.is_relative_to(home):
+            raise ValueError("registry and project paths must be separate")
+    if args.command == "resume":
+        args.readonly = not any(hasattr(args, key) for key in args.takeover_options)
+    if (args.command in ("resume", "recover", "tasks", "imports") and args.readonly
+            and getattr(args, "task_id", None) is None
+            and not (home / args.profile / "registry" / "registry.sqlite3").exists()):
+        if args.command == "imports" and (args.operation != "list" or args.import_id):
+            raise ValueError("unknown import")
+        return []
+    with closing(Registry(args.home, args.profile)) as registry:
+        if getattr(args, "readonly", False):
+            registry.db.execute("PRAGMA query_only=ON")
+            registry.db.execute("BEGIN")
+        return args.handler(registry, args)
+
+
+def main(argv=None):
+    try:
+        args = parser().parse_args(argv)
+        result = execute(args)
+        print(safe_json(result))
+        if (args.command == "doctor" and not result["ok"]
+                or args.command == "verify" and result["status"] in ("fail", "stale")
+                or getattr(args, "action", None) == "run" and result["success"] is not True):
+            return 1
+        return 0
+    except (ValueError, OSError, sqlite3.Error, TypeError, OverflowError, RuntimeError) as exc:
+        message = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+        print(json.dumps({"error": redact(message)[:512]}), file=sys.stderr)
+        return 2

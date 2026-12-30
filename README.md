@@ -1,1 +1,155 @@
-# agentic-pipeline
+# Agentic Pipeline
+
+Keep a T3 Code task across chats and process restarts. The parent uses a local
+JSON CLI to record decisions, workspaces, attempts and verification. A fresh
+chat can find the task, inspect the actual checkout and continue from the
+first unfinished step. The CLI stores its state outside managed repositories.
+
+## Install for T3 Code
+
+Use a trusted checkout on macOS with Bash, Git and Python 3.11+ including
+SQLite with JSON and `unixepoch()` support. No Python packages or daemon
+are required.
+
+```bash
+./install.sh
+./install.sh check
+```
+
+The installer links the command at `~/.local/bin/agentic-pipeline` and the
+Codex skill at `~/.codex/skills/agentic-pipeline` to one versioned release
+under `~/.local/lib/agentic-pipeline`. It leaves shell and T3 settings alone.
+Keep this checkout for `./install.sh update`, `./install.sh rollback` and
+`./install.sh uninstall`. Uninstall retains task data and worktrees. Check
+runs an isolated local smoke test. Confirm skill discovery and provider
+access separately in a new T3 Codex chat.
+
+The parent uses OpenAI Astra high on the default tier. Writers and independent
+external review use Astra. Other review and support roles use OpenCode Free
+DeepSeek V4.1 Flash high. Check [exact routes and access](skill/roles.md)
+before sharing code. A quota failure or missing receipt leaves work
+unverified. No automatic provider switch is made.
+
+## Start and resume
+
+Open the intended repository in T3. Give the parent a goal and a profile,
+for example `$agentic-pipeline full Fix duplicate invoice retries in WORK`.
+The [skill](skill/SKILL.md) drives native T3 operations. The CLI alone
+does not start agents, switch chats or create worktrees.
+
+| Mode | Scope |
+| --- | --- |
+| `quick` | One small fix with verification |
+| `full` | Baseline, plan, execution, reviews, docs and local handoff |
+| `from-plan` | Execute an approved plan through handoff |
+| `review-only` | Review a verified, nonempty change range |
+| `pr-only` | Prepare a local draft with review evidence or an authorized waiver |
+| `eval` | Run the plan in a disposable checkout |
+
+In a new chat use `$agentic-pipeline resume AL-007` with the same profile,
+or describe the project and goal. For direct inspection from any directory,
+use the actual ID returned by the search.
+
+```bash
+ap() { "$HOME/.local/bin/agentic-pipeline" --profile WORK "$@"; }
+ap tasks
+ap resume --search invoice
+ap recover
+ap status AL-007
+ap requirements AL-007
+ap recovery AL-007
+ap agents AL-007
+ap history AL-007
+```
+
+Discovery leaves ownership intact. Verify the requirements, decisions,
+checkout identity, branch, HEAD and local diff. A new owner must reconcile
+the previous run, all outstanding T3 requests and interrupted checks. An
+expired lease alone cannot establish that a writer stopped. A successful
+takeover increments the generation and blocks stale registry writes. Run
+fresh checks before accepting results.
+
+A request ID is stored before delegation. If a chat closes before the T3
+task ID is saved, look up the original attempt and inspect its work. When
+host evidence is unavailable or ambiguous, stop and reconcile manually.
+Never reissue accepted work. See [recovery](skill/recovery.md) for proof
+formats, heartbeat, pause, handoff and pre-compaction checkpoints.
+
+## Workspaces and checks
+
+A new independent task can reuse a clean, free checkout. For a dirty or
+occupied checkout the skill requests a T3 worktree and verifies it before
+binding. Dependent work needs an explicit base and integration choice.
+Uncommitted changes stay in place. Stop on a missing checkout. Reserve
+shared resources such as ports and databases separately. Serialize writers
+unless the host supplies independent change attribution for each attempt.
+Read-only reviews may run concurrently.
+
+Follow [the workflow](skill/workflow.md) for task creation, budgets, stage
+gates and local delivery. Apply task constraints, repository rules and CI,
+project settings, organization settings and global defaults in that order.
+A repository can supply `.llm/verify.json` and `.llm/manifest.json`. For a
+project without these files, the owner can save trusted checks externally.
+For example, in a Python unittest project, set the three shell variables
+from the active reservation before running this command.
+
+```bash
+ap config "$id" --owner "$owner" --generation "$generation" --scope project \
+  --value '{"steps":[{"name":"test","cmd":"python3 -B -m unittest discover"}]}'
+ap config "$id"
+```
+
+Overrides cannot weaken required checks. Inspect actual CI and invoked
+scripts. Static analysis covers identifiable inputs and cannot sandbox
+arbitrary project code. A missing baseline or changed pinned input blocks
+acceptance. Review legitimate CI changes separately and establish a trusted
+baseline before continuing. Partial checks cannot authorize handoff.
+The workflow ends locally with evidence and a draft for human publication.
+
+## Operate the registry
+
+The default profile is `personal`. Use `--profile WORK` consistently for
+work data. Each profile has a private SQLite WAL database and checksummed
+artifacts under `~/Library/Application Support/agentic-pipeline/<profile>/registry`.
+Use a dedicated `--home` outside Git checkouts to relocate the product root.
+Keep secrets and transcripts out of inputs. Pattern-based redaction has limits.
+
+| Command using the helper above | Result |
+| --- | --- |
+| `ap worktrees`, `ap cleanup --dry-run` | Inspect reservations and cleanup candidates without deletion |
+| `ap doctor`, `ap backup` | Check integrity or back up SQLite |
+| `ap stats`, `ap stats AL-007`, `ap stage-report AL-007` | Inspect usage and coverage. Missing measurements stay unknown |
+| `ap dashboard` | Write a private offline HTML snapshot and return its path |
+| `ap import "$repo"`, `ap imports list` | Quarantine bounded legacy evidence for manual reconciliation. Originals stay in place |
+| `ap evals --help` | Record and compare offline cases in disposable clones |
+
+Protect artifacts and source separately from database backups. An authorized
+`snapshot --opt-in` captures Git-visible text patches and non-ignored untracked
+UTF-8 files. Sensitive or unsupported content can cause rejection. Check for
+ignored and hidden changes separately. Import grants no ownership. There is
+no automatic restore or deletion of working files.
+
+## Components and development
+
+| Responsibility | Source |
+| --- | --- |
+| CLI and installation | [CLI](pipeline/cli.py), [installer](installer.py) |
+| Transactions and private storage | [Registry](pipeline/registry.py), [artifacts](pipeline/artifacts.py), [privacy](pipeline/privacy.py) |
+| Ownership and resumption | [Lifecycle](pipeline/lifecycle.py), [recovery](pipeline/recovery.py), [workspace](pipeline/workspace.py) |
+| Workflow and T3 | [Stages](pipeline/workflow.py), [dispatch](pipeline/dispatch.py), [routing](pipeline/t3.py), [batches](pipeline/batch.py) |
+| Verification | [Configuration](pipeline/config.py), [policy](pipeline/policy.py), [checks](pipeline/checks.py), [evidence](pipeline/verification.py) |
+| Reports and migration | [Analytics](pipeline/analytics.py), [dashboard](pipeline/dashboard.py), [evals](pipeline/evals.py), [import](pipeline/legacy.py) |
+
+Run from the distribution checkout with Git metadata available.
+
+```bash
+git diff --check
+git diff --cached --check
+python3 -m unittest discover
+```
+
+Restart tests use separate CLI processes and simulated T3 receipts. Validate
+an actual reboot and cross-chat host access in the intended T3 environment
+before relying on unattended recovery.
+
+[Implementation plan](docs/plans/20261229-pipeline.md) · [MIT license](LICENSE)

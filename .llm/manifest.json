@@ -1,0 +1,97 @@
+{
+  "version": 1,
+  "generated": "2026-12-30",
+  "module": "agentic-pipeline",
+  "documents": [
+    {
+      "id": "readme",
+      "path": "README.md",
+      "title": "Agentic Pipeline for T3 Code",
+      "summary": "Install, operate, resume and verify durable T3 tasks.",
+      "tags": [
+        "readme",
+        "overview"
+      ],
+      "related": [
+        "skill",
+        "plan",
+        "license"
+      ]
+    },
+    {
+      "id": "license",
+      "path": "LICENSE",
+      "title": "MIT License",
+      "summary": "MIT License, Copyright (c) 2026 Zakharenko Nikita.",
+      "tags": [
+        "license",
+        "legal"
+      ],
+      "related": [
+        "readme"
+      ]
+    },
+    {
+      "id": "skill",
+      "path": "skill/SKILL.md",
+      "title": "T3 parent entry and task creation",
+      "related": [
+        "readme"
+      ]
+    },
+    {
+      "id": "workflow",
+      "path": "skill/workflow.md",
+      "title": "Stage gates and verification",
+      "related": [
+        "readme"
+      ]
+    },
+    {
+      "id": "roles",
+      "path": "skill/roles.md",
+      "title": "Provider routes and delegation receipts",
+      "related": [
+        "readme"
+      ]
+    },
+    {
+      "id": "recovery",
+      "path": "skill/recovery.md",
+      "title": "Workspaces, takeover and operator guide",
+      "related": [
+        "readme"
+      ]
+    },
+    {
+      "id": "plan",
+      "path": "docs/plans/20261229-pipeline.md",
+      "title": "Implementation plan",
+      "related": [
+        "readme"
+      ]
+    }
+  ],
+  "entrypoints": [
+    {
+      "id": "install",
+      "path": "install.sh",
+      "title": "Single installer and release management"
+    },
+    {
+      "id": "cli",
+      "path": "pipeline/__main__.py",
+      "title": "JSON command line"
+    },
+    {
+      "id": "registry",
+      "path": "pipeline/registry.py",
+      "title": "SQLite storage and migrations"
+    },
+    {
+      "id": "tests",
+      "path": "tests",
+      "title": "Unittest discovery suite"
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "timeout_s": 900,
+  "fingerprint_exclude": [
+    ".llm",
+    "docs/agentic",
+    "docs/plans"
+  ],
+  "steps": [
+    {
+      "name": "diff-check",
+      "cmd": "git diff --check",
+      "blocking": true
+    },
+    {
+      "name": "diff-cached-check",
+      "cmd": "git diff --cached --check",
+      "blocking": true
+    },
+    {
+      "name": "test",
+      "cmd": "python3 -m unittest discover"
+    }
+  ]
+}

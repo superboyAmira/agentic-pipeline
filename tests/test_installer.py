@@ -1,0 +1,292 @@
+"""Run the distribution under disposable homes, never against an installed profile."""
+import errno
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+import zipfile
+
+import installer
+
+
+SOURCE = Path(__file__).resolve().parents[1]
+NAME = "agentic-pipeline"
+
+
+class InstallerTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.scratch = Path(temp.name).resolve()
+        self.home = self.scratch / "user home"
+        self.home.mkdir()
+        self.dist = self.scratch / "source tree"
+        self.dist.mkdir()
+        for name in ("install.sh", "installer.py", "LICENSE"):
+            shutil.copy2(SOURCE / name, self.dist)
+        for name in ("pipeline", "skill"):
+            shutil.copytree(SOURCE / name, self.dist / name, ignore=shutil.ignore_patterns("__pycache__"))
+        self.cwd = self.scratch / "outside"
+        self.cwd.mkdir()
+        self.env = dict(HOME=str(self.home), PATH=os.environ["PATH"], TMPDIR=str(self.scratch),
+                        PYTHONPATH=str(self.cwd))
+        self.root = self.home / ".local/lib" / NAME
+        self.current = self.root / "current"
+        self.cli = self.home / ".local/bin" / NAME
+        self.skill = self.home / ".codex/skills" / NAME
+        self.product = self.home / "Library/Application Support" / NAME
+
+    def invoke(self, *argv, error=False):
+        result = subprocess.run(argv, cwd=self.cwd, env=self.env, timeout=30, text=True,
+                                stdin=subprocess.DEVNULL, capture_output=True)
+        self.assertEqual(result.returncode, 2 if error else 0, (argv, result.stdout, result.stderr))
+        return result.stderr if error else result.stdout
+
+    def install(self, *args, error=False):
+        return self.invoke(self.dist / "install.sh", *args, error=error)
+
+    def test_isolated_install_check_and_execution_without_sources(self):
+        (self.cwd / "pipeline.py").write_text("raise RuntimeError('unsafe import')\n")
+        (self.dist / "pipeline/private_notes.py").write_text("unrelated = True\n")
+        self.install()
+        self.install("check")
+        self.assertFalse(self.product.exists())
+        self.assertFalse((self.home / ".codex/config.toml").exists())
+        self.assertTrue(os.access(self.cli, os.X_OK))
+        self.assertRegex(os.readlink(self.current), r"^v1-[a-f0-9]{64}$")
+        self.assertEqual(self.skill.resolve(), self.current.resolve() / "skill")
+        for doc in ("SKILL.md", "workflow.md", "roles.md", "recovery.md"):
+            self.assertEqual((self.skill / doc).read_bytes(), (SOURCE / "skill" / doc).read_bytes())
+        with zipfile.ZipFile(self.current / "pipeline.zip") as archive:
+            self.assertEqual(set(archive.namelist()),
+                             {"pipeline/" + p.name for p in (SOURCE / "pipeline").glob("*.py")})
+        self.dist.rename(self.scratch / "unavailable")
+        self.assertTrue(json.loads(self.invoke(self.cli, "--profile", "WORK", "doctor"))["ok"])
+        self.assertTrue((self.product / "WORK/registry/registry.sqlite3").is_file())
+        self.assertEqual(json.loads(self.invoke(self.cli, "resume", "--search", "example")), [])
+        self.assertFalse((self.product / "personal").exists())
+        self.assertEqual([p.name for p in self.cwd.iterdir()], ["pipeline.py"])
+
+    def test_upgrade_idempotence_and_manual_rollback(self):
+        self.install()
+        original = self.current.resolve()
+        inode = self.current.lstat().st_ino
+        self.install("install")
+        self.assertEqual(self.current.lstat().st_ino, inode)
+        self.install("rollback", error=True)
+        with (self.dist / "skill/roles.md").open("a") as doc:
+            doc.write("\nNew role guidance.\n")
+        self.install("update")
+        updated = self.current.resolve()
+        self.assertNotEqual(updated, original)
+        self.assertIn("New role guidance", (self.skill / "roles.md").read_text())
+        self.assertEqual(self.cli.resolve().parent, updated)
+        self.install()
+        self.install("rollback")
+        self.assertEqual(self.cli.resolve().parent, original)
+        self.assertNotIn("New role guidance", (self.skill / "roles.md").read_text())
+        self.install("check")
+
+    def inject_activation_fault(self):
+        # Let staging pass and force a readiness failure after the actual switch.
+        with (self.dist / "pipeline/cli.py").open("a") as cli:
+            cli.write("\nif 'agentic-pipeline' in Path(sys.path[0]).parts:\n"
+                      "    raise RuntimeError('activated release fault')\n")
+
+    def test_failed_first_activation_removes_release_and_links(self):
+        self.inject_activation_fault()
+        error = self.install(error=True)
+        self.assertIn("non-zero exit status", error)
+        self.assertIn(str(self.cli), error)
+        for path in (self.cli, self.skill, self.current, self.root / ".owner", self.root):
+            self.assertFalse(os.path.lexists(path), path)
+        self.assertEqual(list(self.root.parent.iterdir()), [])
+
+    def test_retry_after_first_install_wrote_only_owner(self):
+        self.root.mkdir(parents=True)
+        marker = self.root / ".owner"
+        marker.write_bytes(installer.MARKER)
+        original = marker.stat().st_ino
+        self.install("check", error=True)
+        self.install()
+        self.install()
+        self.install("check")
+        self.assertEqual(marker.stat().st_ino, original)
+        self.assertFalse(os.path.lexists(self.root / "previous"))
+
+    def test_incomplete_install_requires_private_marker_and_absent_pointer(self):
+        self.root.mkdir(parents=True)
+        marker = self.root / ".owner"
+        foreign = self.cwd / "foreign"
+        foreign.write_bytes(installer.MARKER)
+        marker.symlink_to(foreign)
+        self.install(error=True)
+        self.assertTrue(marker.is_symlink())
+        marker.unlink()
+        marker.write_bytes(b"unrelated")
+        self.install(error=True)
+        self.assertEqual(marker.read_bytes(), b"unrelated")
+        marker.write_bytes(installer.MARKER)
+        self.current.symlink_to("v1-" + "0" * 64)
+        self.install(error=True)
+        self.assertEqual(os.readlink(self.current), "v1-" + "0" * 64)
+        self.assertEqual(foreign.read_bytes(), installer.MARKER)
+        self.assertFalse(os.path.lexists(self.cli))
+        self.assertFalse(os.path.lexists(self.skill))
+
+    def test_retry_after_release_rename_preserves_existing_state_on_failure(self):
+        self.install()
+        release = self.current.resolve()
+        for link in (self.cli, self.skill, self.current):
+            link.unlink()
+        self.inject_activation_fault()
+        self.assertIn("non-zero exit status", self.install(error=True))
+        self.assertEqual(set(self.root.iterdir()), {self.root / ".owner", release})
+        self.assertEqual((self.root / ".owner").read_bytes(), installer.MARKER)
+        shutil.copy2(SOURCE / "pipeline/cli.py", self.dist / "pipeline/cli.py")
+        self.install()
+        self.assertEqual(self.current.resolve(), release)
+        self.install("check")
+
+    def test_missing_current_rejects_ambiguous_or_modified_installations(self):
+        self.install()
+        release = self.current.resolve()
+        self.current.unlink()
+        self.install(error=True)
+        self.assertTrue(self.cli.is_symlink())
+        self.assertTrue(self.skill.is_symlink())
+        self.cli.unlink()
+        self.skill.unlink()
+        previous = self.root / "previous"
+        previous.symlink_to(release.name)
+        self.install(error=True)
+        self.assertEqual(os.readlink(previous), release.name)
+        previous.unlink()
+        note = self.root / "personal"
+        note.write_text("keep")
+        self.install(error=True)
+        self.assertEqual(note.read_text(), "keep")
+        note.unlink()
+        (release / "LICENSE").write_text("modified")
+        self.install(error=True)
+        self.assertEqual((release / "LICENSE").read_text(), "modified")
+        self.assertFalse(os.path.lexists(self.current))
+
+    def test_concurrent_install_refused_until_home_lock_released(self):
+        fd = os.open(self.home, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self.assertIn(f"[Errno {errno.EWOULDBLOCK}]", self.install(error=True))
+            self.assertEqual(list(self.home.iterdir()), [])
+        finally:
+            os.close(fd)
+        self.install()
+        self.install("check")
+
+    def test_failed_update_restores_previous_release_and_links(self):
+        self.install()
+        original = self.current.resolve()
+        entries = set(self.root.iterdir())
+        self.inject_activation_fault()
+        self.assertIn("non-zero exit status", self.install("update", error=True))
+        self.assertEqual(self.current.resolve(), original)
+        self.assertEqual(set(self.root.iterdir()), entries)
+        self.install("check")
+        self.assertTrue(json.loads(self.invoke(self.cli, "doctor"))["ok"])
+
+    def test_incomplete_distribution_and_missing_git_do_not_activate(self):
+        (self.dist / "skill/workflow.md").unlink()
+        self.install(error=True)
+        self.assertFalse(os.path.lexists(self.cli))
+        self.assertFalse(self.root.exists())
+        shutil.copy2(SOURCE / "skill/workflow.md", self.dist / "skill")
+        for tool in ("dirname", "python3"):
+            (self.cwd / tool).symlink_to(shutil.which(tool))
+        self.env["PATH"] = str(self.cwd)
+        self.assertIn("git", self.install(error=True))
+        self.assertFalse(os.path.lexists(self.skill))
+
+    def test_refuses_collisions_and_redirected_parent_before_writing(self):
+        self.cli.parent.mkdir(parents=True)
+        self.cli.write_text("user tool")
+        self.install(error=True)
+        self.assertEqual(self.cli.read_text(), "user tool")
+        self.assertFalse(self.root.exists())
+        self.cli.unlink()
+        self.skill.parent.mkdir(parents=True)
+        self.skill.symlink_to(self.scratch / "absent")
+        self.install(error=True)
+        self.assertTrue(self.skill.is_symlink())
+        self.skill.unlink()
+        self.skill.mkdir()
+        self.install(error=True)
+        self.assertTrue(self.skill.is_dir())
+        self.skill.rmdir()
+        self.skill.parent.rmdir()
+        self.skill.parent.symlink_to(self.cwd, target_is_directory=True)
+        self.install(error=True)
+        self.assertFalse(os.path.lexists(self.cwd / NAME))
+        self.assertFalse(os.path.lexists(self.cli))
+        self.skill.parent.unlink()
+        self.root.mkdir(parents=True)
+        self.install(error=True)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_refuses_redirected_release_and_user_replacements(self):
+        self.install()
+        original = self.current.resolve()
+        self.current.unlink()
+        self.current.symlink_to(self.cwd)
+        for action in ("update", "uninstall"):
+            self.install(action, error=True)
+            self.assertEqual(self.current.resolve(), self.cwd)
+        self.current.unlink()
+        self.current.symlink_to(original.name)
+        self.cli.unlink()
+        self.cli.write_text("another tool")
+        self.install("uninstall", error=True)
+        self.assertEqual(self.cli.read_text(), "another tool")
+        self.cli.unlink()
+        (self.skill / "roles.md").write_text("personal notes")
+        for action in ("update", "uninstall"):
+            self.install(action, error=True)
+            self.assertEqual((self.skill / "roles.md").read_text(), "personal notes")
+
+    def test_uninstall_only_owned_files_preserves_settings_profiles_and_neighbors(self):
+        settings = self.home / ".codex/config.toml"
+        settings.parent.mkdir()
+        settings.write_text("keep")
+        self.install()
+        for profile in ("personal", "WORK"):
+            self.invoke(self.cli, "--profile", profile, "doctor")
+        saved = {p: p.read_bytes() for p in self.product.rglob("*") if p.is_file()}
+        for profile in ("personal", "WORK"):
+            self.assertIn(self.product / profile / "registry/registry.sqlite3", saved)
+        peers = [self.cli.parent / "other", self.skill.parent / "other", self.home / "worktree"]
+        for path in peers:
+            path.write_text("keep")
+        with (self.dist / "skill/SKILL.md").open("a") as doc:
+            doc.write("\nRelease two.\n")
+        self.install("update")
+        self.install("uninstall")
+        self.install("uninstall")
+        for path in (self.cli, self.skill, self.root):
+            self.assertFalse(os.path.lexists(path))
+        for path in [settings, *peers]:
+            self.assertEqual(path.read_text(), "keep")
+        for path, data in saved.items():
+            self.assertEqual(path.read_bytes(), data)
+
+    def test_uninstall_keeps_unrelated_files_inside_owned_directories(self):
+        self.install()
+        note = self.skill.resolve() / "personal.md"
+        note.write_text("mine")
+        self.install("uninstall")
+        self.assertIn("unowned installation", self.install(error=True))
+        self.assertEqual(note.read_text(), "mine")
+        self.assertFalse(os.path.lexists(self.cli))
+        self.assertFalse(os.path.lexists(self.skill))

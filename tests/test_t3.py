@@ -1,0 +1,292 @@
+"""Synthetic host catalog, plan and turn fixtures. No T3 installation required."""
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+
+from pipeline import batch, t3, usage
+
+
+def settled(status="completed", **fields):
+    return dict(status=status, workState="result_available", hasPendingChildRuns=False, **fields)
+
+
+def capabilities():
+    def provider(name, model, **options):
+        descriptors = [{"id": k, "values": [v]} for k, v in options.items()]
+        return dict(providerInstanceId=name, driverKind=name, canRunChildTask=True,
+                    canRunCrossProviderChildTask=True, models=[dict(id=model, options=descriptors)])
+
+    return dict(inheritedProviderInstanceId="codex", inheritedModel="gpt-6.3-astra",
+                inheritedOptions=[dict(id="reasoningEffort", value="high"), dict(id="serviceTier", value="default")],
+                providers=[provider("codex", "gpt-6.3-astra", reasoningEffort="high", serviceTier="default"),
+                           provider("opencode", "opencode/deepseek-v4.1-flash-free", variant="high")])
+
+
+class Routing(unittest.TestCase):
+    def test_terminal_status_requires_native_evidence(self):
+        for requested, native in (("completed", "completed"), ("partial", "completed"),
+                                  ("failed", "failed"), ("failed", "interrupted"), ("cancelled", "cancelled")):
+            receipt = settled(native, latestTerminalStatus=native)
+            t3.validate_status(receipt, requested)
+            for key in ("status", "workState", "hasPendingChildRuns"):
+                with self.subTest(requested=requested, key=key), self.assertRaises(ValueError):
+                    t3.validate_status({k: v for k, v in receipt.items() if k != key}, requested)
+        for field in (dict(status="partial"), dict(hasPendingChildRuns=0), dict(hasPendingChildRuns=None)):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                t3.validate_status({**settled(), **field}, "partial")
+
+    def test_exact_stable_launch(self):
+        catalog = capabilities()
+        astra = dict(providerInstanceId="codex", model="gpt-6.3-astra",
+                     options=dict(reasoningEffort="high", serviceTier="default"))
+        flash = dict(providerInstanceId="opencode", model="opencode/deepseek-v4.1-flash-free",
+                     options=dict(variant="high"))
+        self.assertEqual(t3.validate_parent(catalog), astra)
+        for role in ("parent", "implementer", "fixer", "docs", "independent-reviewer", "external-reviewer"):
+            result = t3.launch(role, "run:1/task-2", catalog)
+            self.assertEqual(result, t3.launch(role, "run:1/task-2", catalog))
+            self.assertEqual(result["clientRequestId"], "run:1/task-2")
+            self.assertEqual(result["target"], astra)
+            self.assertEqual(result["mode"], "async")
+            self.assertEqual(result["isolation"], "shared")
+            self.assertNotIn("task", result)
+        for role in ("support", "plan-reviewer", "quality", "reviewer"):
+            self.assertEqual(t3.launch(role, "id", catalog)["target"], flash)
+        self.assertEqual(catalog, capabilities())
+        catalog["inheritedOptions"].pop()
+        self.assertEqual(t3.validate_parent(catalog), astra)
+
+    def test_astra_standard_host_metadata_only(self):
+        catalog = capabilities()
+        metadata = dict(id="cyberAccessProgram", value="standard")
+        catalog["inheritedOptions"].append(metadata)
+        catalog["providers"][0]["models"][0]["options"].append(
+            dict(id="cyberAccessProgram", values=["standard"]))
+        target = t3.launch("implementer", "one", catalog)["target"]
+        self.assertEqual(target, t3.validate_parent(capabilities()))
+        observed = dict(target, options=catalog["inheritedOptions"], executedModel=target["model"])
+        self.assertEqual(t3.validate_observed(target, observed), target["model"])
+        options = dict(target["options"], cyberAccessProgram="standard")
+        t3.validate_observed(target, dict(observed, options=options))
+        self.assertEqual(options["cyberAccessProgram"], "standard")
+        for extra in ([dict(metadata, value="other")], [dict(id="unknown", value="standard")],
+                      [metadata, metadata]):
+            bad = capabilities()
+            bad["inheritedOptions"].extend(extra)
+            with self.assertRaises(ValueError):
+                t3.validate_parent(bad)
+            with self.assertRaises(ValueError):
+                t3.validate_observed(target, dict(observed, options=bad["inheritedOptions"]))
+        flash = t3.launch("reviewer", "two", catalog)["target"]
+        with self.assertRaises(ValueError):
+            t3.validate_observed(flash, dict(flash, options=dict(flash["options"], cyberAccessProgram="standard")))
+
+    def test_executed_model_is_independent_evidence(self):
+        for role in ("implementer", "reviewer"):
+            target = t3.launch(role, "one", capabilities())["target"]
+            self.assertIsNone(t3.validate_observed(target, target))
+            self.assertIsNone(t3.validate_observed(target, dict(target, executedModel=None)))
+            for executed in ("different", "", False):
+                with self.assertRaisesRegex(ValueError, "executedModel"):
+                    t3.validate_observed(target, dict(target, executedModel=executed))
+            with self.assertRaises(ValueError):
+                t3.validate_observed(target, dict(target, model="other", executedModel=target["model"]))
+
+    def test_explicit_access_and_read_only_contract(self):
+        for role in ("reviewer", "plan-reviewer", "independent-reviewer", "testing", "implementation"):
+            for auto in (False, True):
+                result = t3.launch(role, "id", capabilities(), auto=auto)
+                self.assertEqual(result["role"], "review")
+                self.assertEqual(result["interactionMode"], "plan")
+                self.assertEqual(result["runtimeMode"], "auto" if auto else "approval-required")
+            with self.assertRaises(ValueError):
+                t3.launch(role, "id", capabilities(), full_access=True)
+        for kwargs, runtime in (({"full_access": True}, "full-access"), ({"auto": True}, "auto"),
+                                ({}, "auto-accept-edits")):
+            self.assertEqual(t3.launch("writer", "id", capabilities(), **kwargs)["runtimeMode"], runtime)
+        for kwargs in ({"full_access": "false"}, {"full_access": True, "auto": True}):
+            with self.assertRaises(ValueError):
+                t3.launch("writer", "id", capabilities(), **kwargs)
+        for role, request in (("unknown", "id"), ("writer", ""), ("writer", "id\n")):
+            with self.assertRaises(ValueError):
+                t3.launch(role, request, capabilities())
+
+    def test_mismatch_or_ambiguous_catalog(self):
+        for mutate in (
+            lambda c: c.update(inheritedModel="wrong"),
+            lambda c: c.update(inheritedProviderInstanceId="other"),
+            lambda c: c["inheritedOptions"][0].update(value="medium"),
+            lambda c: c["inheritedOptions"][1].update(value="fast"),
+            lambda c: c["inheritedOptions"].append(c["inheritedOptions"][0]),
+            lambda c: c["providers"].pop(),
+            lambda c: c["providers"].append(c["providers"][1]),
+            lambda c: c["providers"][1].update(driverKind="other"),
+            lambda c: c["providers"][1].update(canRunCrossProviderChildTask=False),
+            lambda c: c["providers"][1].update(canRunChildTask=False),
+            lambda c: c["providers"][1]["models"][0].update(id="other"),
+            lambda c: c["providers"][1]["models"].append(c["providers"][1]["models"][0]),
+            lambda c: c["providers"][1]["models"][0]["options"][0].update(id="effort"),
+            lambda c: c["providers"][1]["models"][0]["options"][0].update(values=["low"]),
+            lambda c: c["providers"][0]["models"][0]["options"].pop(),
+        ):
+            catalog = capabilities()
+            mutate(catalog)
+            with self.assertRaises(ValueError):
+                t3.launch("reviewer", "id", catalog)
+
+    def test_observation_and_input_rejection(self):
+        expected = t3.launch("reviewer", "id", capabilities())["target"]
+        t3.validate_observed(expected, dict(expected, options=[dict(id="variant", value="high")]))
+        for changed in ({"driverKind": "other"}, {"providerInstanceId": "other"}, {"model": "wrong"},
+                        {"options": {"variant": "low"}}, {"options": None}):
+            with self.assertRaises(ValueError):
+                t3.validate_observed(expected, dict(expected, **changed))
+        snapshot = {"tree": "a", "rules": "b", "plan": "c", "patch": "d"}
+        t3.validate_inputs(snapshot, snapshot.copy())
+        for key in snapshot:
+            with self.assertRaises(ValueError):
+                t3.validate_inputs(snapshot, dict(snapshot, **{key: "changed"}))
+        with self.assertRaises(ValueError):
+            t3.validate_inputs({}, {})
+        with self.assertRaises(ValueError):
+            t3.validate_inputs({"tree": None}, {"tree": None})
+
+
+class Workspace(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+
+
+def task(number, path, deps="none", done=False):
+    return (f"### Task {number}: example\n**Files:**\n- Modify: `{path}`\nDepends on: {deps}\n"
+            f"- [{'x' if done else ' '}] implement\n")
+
+
+class Selection(Workspace):
+    def numbers(self, text):
+        return [r["number"] for r in batch.select(self.root, text)]
+
+    def test_fenced_examples_are_not_plan_metadata(self):
+        for marker in ("````", "~~~"):
+            example = (f"  {marker}markdown\n- [ ] example\n```\n" + task(2, "../outside", "99")
+                       + f"  {marker + marker[0]}\n")
+            plan = task(1, "a", done=True) + example + task(2, "b", "1")
+            with self.subTest(marker=marker):
+                self.assertEqual([s.checks for s in batch.sections(plan)], [["x"], [" "]])
+                self.assertEqual(self.numbers(plan), [2])
+        with self.assertRaises(ValueError):
+            batch.sections("```md\n" + task(1, "example") + "```\n")
+
+    def test_prefix_dependencies_and_resume(self):
+        plan = "".join(task(n, f"{n}.py") for n in range(1, 6))
+        self.assertEqual(self.numbers(plan), [1, 2, 3])
+        self.assertEqual(self.numbers(plan.replace("[ ]", "[x]", 3)), [4, 5])
+        self.assertEqual(self.numbers(plan.replace("[ ]", "[x]")), [])
+        self.assertEqual(self.numbers(task(1, "a") + task(2, "b", "1")), [1])
+        self.assertEqual(self.numbers(task(1, "a", done=True) + task(2, "b", "1") + task(3, "c")), [2, 3])
+        for plan in ("", task(1, "a", "2"), task(1, "a") + task(1, "b")):
+            with self.assertRaises(ValueError):
+                self.numbers(plan)
+
+    def test_conflicts_aliases_and_unclear_scopes(self):
+        (self.root / "dir").mkdir()
+        (self.root / "alias").symlink_to("dir")
+        (self.root / "linked").touch()
+        os.link(self.root / "linked", self.root / "hard")
+        for path in ("dir/a", "DIR/A", "alias/a", "dir/a/b", "../x", "dir/../x", "/x", "hard", "*", ".git/config"):
+            with self.subTest(path=path):
+                self.assertEqual(self.numbers(task(1, "dir/a") + task(2, path) + task(3, "b")), [1])
+        self.assertEqual(self.numbers(task(1, "a") + task(2, "b").replace("implement", "needs task 1")), [1])
+        self.assertEqual(self.numbers(task(1, "a").replace("Depends on: none", "") + task(2, "b")), [1])
+
+    def test_serial_barriers_preserve_only_the_leading_file_block(self):
+        first = task(1, "a").replace("- Modify: `a`", "- Create / Modify: `a`, `b`\n- Test: `test`")
+        for barrier in ("Constraints: serial", "Parallel group: none", "Unknown header"):
+            plan = first.replace("Depends on:", barrier + "\nDepends on:") + task(2, "c")
+            with self.subTest(barrier=barrier):
+                self.assertEqual(batch.select(self.root, plan),
+                                 [dict(number=1, files=["a", "b", "test"], group=None)])
+        plan = first.replace("implement", "needs task 2\n- Modify: `outside`")
+        self.assertEqual(batch.select(self.root, plan)[0]["files"], ["a", "b", "test"])
+
+    def test_plain_path_is_never_a_markdown_list(self):
+        self.assertFalse(batch.valid_path(self.root, "a`, `b"))
+        self.assertEqual(batch.select(self.root, task(1, "a`, `b"))[0]["files"], ["a", "b"])
+
+
+class Usage(Workspace):
+    def setUp(self):
+        super().setUp()
+        self.db = self.root / "state.sqlite"
+
+    def add(self, turn, start, end, *, thread="t", status="complete", **counts):
+        payload = dict(model="fixture", tokenUsage=dict(inputTokens=99000),
+                       turnTokenUsage=dict(usageScope="main_agent", usageStatus=status, **counts))
+
+        def stamp(t):
+            return f"1970-01-01T00:00:{t:02d}Z" if t is not None else None
+
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS orchestration_v2_projection_provider_turns "
+                       "(provider_turn_id, thread_id, started_at, completed_at, payload_json)")
+            db.execute("INSERT INTO orchestration_v2_projection_provider_turns VALUES (?,?,?,?,?)",
+                       (turn, thread, stamp(start), stamp(end), json.dumps(payload)))
+            db.commit()
+
+    def test_incomplete_offline_and_zero(self):
+        job = dict(childThreadId="t")
+        self.assertIsNone(usage.child(job, database=self.db)["inputTokens"])
+        self.assertFalse(self.db.exists())
+        self.add("a", 1, 2, inputTokens=0, outputTokens=3)
+        result = usage.child(dict(job, outputTokens=0), database=self.db)
+        self.assertEqual(result["inputTokens"], 0)
+        self.assertEqual(result["outputTokens"], 0)
+        self.assertIsNone(result["cachedInputTokens"])
+        self.add("b", 3, 4, status="partial", inputTokens=9, outputTokens=4)
+        self.add("c", 5, None, inputTokens=13, outputTokens=3)
+        self.add("d", 6, 7, inputTokens=True, outputTokens=8)
+        totals = usage.summarize(usage.turns(self.db, "t"))
+        self.assertEqual(totals["covered"], 1)
+        self.assertEqual(totals["coverage"], "incomplete")
+        self.assertIsNone(totals["inputTokens"])
+        self.assertIsNone(totals["outputTokens"])
+        self.db.write_bytes(b"invalid")
+        self.assertEqual(usage.summarize(usage.turns(self.db, "t"))["coverage"], "unknown")
+
+    def test_duplicate_and_conflicting_measurements(self):
+        for _ in range(2):
+            self.add("a", 1, 2, inputTokens=8, outputTokens=2, cachedInputTokens=5)
+        self.add("b", 3, 4, inputTokens=6, outputTokens=1, cachedInputTokens=0)
+        before = self.db.read_bytes()
+        result = usage.child({"childThreadId": "t"}, database=self.db)
+        self.assertEqual(result["inputTokens"], 14)
+        self.assertEqual(result["outputTokens"], 3)
+        self.assertEqual(result["cachedInputTokens"], 5)
+        self.assertEqual(before, self.db.read_bytes())
+        self.add("a", 1, 2, inputTokens=300, outputTokens=2, cachedInputTokens=1)
+        self.assertIsNone(usage.child({"childThreadId": "t"}, database=self.db)["inputTokens"])
+
+    def test_delegated_id_and_thread_isolation(self):
+        self.add("one", 1, 2, thread="thread:delegated-task:42", inputTokens=8, outputTokens=2)
+        self.add("one", 3, 4, thread="other", inputTokens=9, outputTokens=1)
+        result = usage.child({"taskId": "node:delegated-task:42"}, database=self.db)
+        self.assertEqual(result["inputTokens"], 8)
+        rows = usage.turns(self.db, "thread:delegated-task:42") + usage.turns(self.db, "other")
+        self.assertEqual(usage.summarize(rows)["inputTokens"], 17)
+
+    def test_parent_deduplication_and_boundaries(self):
+        mark = dict(type="mark", thread="t", run_id="r", ts=1, step="4", attempt=1)
+        events = [mark, dict(mark, ts=5, attempt=2), dict(type="finished", ts=10)]
+        for start in (2, 4, 7, 11):
+            self.add(str(start), start, start + 2, inputTokens=5, outputTokens=1)
+        rows = usage.parent_turns(events, database=self.db)
+        self.assertEqual([r["attempt"] for r in rows], [1, None, 2])
+        events.append(dict(type="t3_usage", turns=rows))
+        self.assertEqual(usage.parent_turns(events, database=self.db), rows)
+        self.assertEqual(usage.parent_turns(events, database=self.root / "offline"), rows)

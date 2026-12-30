@@ -1,0 +1,93 @@
+"""Redact text and JSON-compatible structures before durable storage."""
+
+import json
+import re
+
+REDACTED = "[REDACTED]"
+_SECRET = re.compile(
+    r"pass(?:word|wd|phrase)|secret|token|api[-_ ]?key|private[-_ ]?key|"
+    r"access[-_ ]?key|authorization|cookie|credential|client[-_ ]?key",
+    re.I,
+)
+_TRANSCRIPT = re.compile(r"transcript|chat[-_ ]?(?:history|log)|^(?:messages|conversation)$", re.I)
+_CHAT_TEXT = re.compile(
+    r"""(?im)^[+\- ]?[ \t]*(?:transcript|chat[-_ ]?(?:history|log)|user|assistant)\s*:"""
+    r"""|["'](?:transcript|messages|conversation|chat_history)["']\s*:"""
+    r"""|["']role["']\s*:\s*["'](?:user|assistant|system|developer|tool)["']"""
+)
+_METRICS = {
+    "input_tokens", "output_tokens", "total_tokens", "cached_tokens", "max_tokens",
+    "inputTokens", "outputTokens", "cachedInputTokens",
+}
+_PRIVATE = re.compile(
+    r"-----BEGIN [^-\n]*PRIVATE KEY-----.*?(?:-----END [^-\n]*PRIVATE KEY-----|\Z)", re.S
+)
+_HEADER = re.compile(r"(?im)\b(authorization|(?:set-)?cookie)\s*:\s*[^\r\n]+")
+_ASSIGNMENT = re.compile(
+    r"""(?ix)(?<![\w.-])([\w.-]*(?:pass(?:word|wd|phrase)|secret|token|api[-_ ]?key|"""
+    r"""private[-_ ]?key|access[-_ ]?key|credential|authorization|cookie)[\w.-]*"""
+    r"""["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&}]+)"""
+)
+_TOKEN = re.compile(
+    r"(?i)\b(?:bearer\s+[^\s,;\"']+|(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|"
+    r"AKIA|ASIA|AIza)[a-z0-9_-]{8,}|eyJ[\w-]+\.[\w-]+\.[\w-]+)"
+)
+_URL = re.compile(r"(://)[^/\s@]+@")
+
+
+def redact(value):
+    """Return a sanitized copy. Drop transcript fields, including nested ones."""
+    if isinstance(value, dict):
+        if "role" in value and "content" in value:
+            return REDACTED
+        result = {}
+        for key, item in value.items():
+            key = str(key)
+            if _TRANSCRIPT.search(key):
+                continue
+            metric = key in _METRICS and (item is None or (type(item) is int and item >= 0))
+            result[redact(key)] = REDACTED if _SECRET.search(key) and not metric else redact(item)
+        return result
+    if isinstance(value, (list, tuple)):
+        return [redact(item) for item in value]
+    if isinstance(value, str):
+        if value.lstrip().startswith(("{", "[")):
+            try:
+                decoded = json.loads(value)
+            except ValueError:
+                pass
+            else:
+                cleaned = redact(decoded)
+                return value if cleaned == decoded else json.dumps(cleaned, ensure_ascii=False)
+        if _CHAT_TEXT.search(value):
+            return REDACTED
+        text = _PRIVATE.sub(REDACTED, value)
+        text = _HEADER.sub(r"\1: " + REDACTED, text)
+        text = _TOKEN.sub(REDACTED, text)
+        text = _URL.sub(r"\1" + REDACTED + "@", text)
+        return _ASSIGNMENT.sub(r"\1" + REDACTED, text)
+    return value
+
+
+def safe_json(value) -> str:
+    """Encode sanitized metadata as deterministic JSON."""
+    return json.dumps(redact(value), sort_keys=True, ensure_ascii=False, allow_nan=False)
+
+
+def redact_output(text: str) -> str:
+    """Mask complete log lines, including assignment values containing spaces."""
+    return redact("".join(
+        REDACTED + ("\n" if line.endswith("\n") else "")
+        if _HEADER.search(line) or _ASSIGNMENT.search(line) else line
+        for line in text.splitlines(keepends=True)
+    ))
+
+
+def sensitive_name(name: str) -> bool:
+    """Reject likely secret or transcript files, including hidden directories."""
+    return bool(_TRANSCRIPT.search(name) or re.search(
+        r"(?i)(?:^\.env(?:\.|$)|^\.(?:ssh|aws|gnupg|npmrc|netrc|pypirc|git)$|"
+        r"^id_(?:rsa|ed25519|ecdsa)|secret|credential|password|token|"
+        r"\.(?:pem|key|p12|pfx|jks|keystore)$|^(?:messages|conversation)\.)",
+        name,
+    ) or redact(name) != name)
