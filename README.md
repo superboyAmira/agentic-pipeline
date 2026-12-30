@@ -24,8 +24,8 @@ Keep this checkout for `./install.sh update`, `./install.sh rollback` and
 runs an isolated local smoke test. Confirm skill discovery and provider
 access separately in a new T3 Codex chat.
 
-The parent uses OpenAI Astra high on the default tier. Writers and independent
-external review use Astra. Other review and support roles use OpenCode Free
+The parent uses OpenAI Astra High on the default tier. By default, writers
+and independent external review use Astra. Other review and support roles use OpenCode Free
 DeepSeek V4.1 Flash high. Check [exact routes and access](skill/roles.md)
 before sharing code. A quota failure or missing receipt leaves work
 unverified. No automatic provider switch is made.
@@ -74,6 +74,37 @@ task ID is saved, look up the original attempt and inspect its work. When
 host evidence is unavailable or ambiguous, stop and reconcile manually.
 Never reissue accepted work. See [recovery](skill/recovery.md) for proof
 formats, heartbeat, pause, handoff and pre-compaction checkpoints.
+
+## Choose child models from JSON
+
+Use [routes.device.json](examples/routes.device.json) as a starting point.
+This example keeps Astra High for the parent, code changes, fixes and
+external review. Neon High handles plan and internal reviews. Luna Medium
+handles bootstrap, research and docs. Change a named preset once to switch
+all roles using it. Omitted roles use the built-in defaults.
+
+From the distribution checkout, save the absolute path in `routes`. Use the
+current T3 capabilities JSON as `caps`, then inspect the resolved role map
+and availability of the targets you will use.
+
+```bash
+routes="$PWD/examples/routes.device.json"
+printf '%s' "$caps" | ap providers --capabilities - --routes-file "$routes"
+```
+
+Supply the file when creating a task. Set `approval_ref` to the nonsecret
+reference for this task's authorization, `repo` to the target checkout,
+and `goal` and `owner` to the requested goal and unique owner.
+
+```bash
+ap new "$repo" --goal "$goal" --owner "$owner" --mode full \
+  --routes-file "$routes" --route-source "$approval_ref"
+```
+
+The CLI pins resolved targets at creation. Editing the file affects future
+tasks only. Omit both flags to restore defaults for a new task. The file
+never grants access. See [route consent](skill/roles.md#route-consent)
+for the JSON format, fixed modes and fallback rules.
 
 ## Workspaces and checks
 

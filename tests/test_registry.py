@@ -9,6 +9,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from pipeline import guidance
 from pipeline.artifacts import read_artifact, snapshot_changes, write_artifact
 from pipeline.privacy import REDACTED, redact
 from pipeline.registry import Fence, Registry, SCHEMA_VERSION
@@ -100,6 +101,38 @@ class RegistryTests(unittest.TestCase):
         with self.reg.transaction(), self.assertRaisesRegex(ValueError, "independent transaction"):
             with self.reg.allocation_lock():
                 self.fail("nested lock")
+
+    def test_peer_checkpoint_during_wal_read_preserves_resource_conflict(self):
+        peer = self.open_registry(profile="WORK")
+        peer.db.execute("INSERT INTO projects(id) VALUES('p')")
+        peer.db.execute("INSERT INTO workspaces(id,project_id,path) VALUES('w','p','root')")
+        peer.db.execute("INSERT INTO leases(workspace_id,resource,owner,generation,expires_at) "
+                        "VALUES('w','shared:device','owner',1,?)", (time.time() + 300,))
+        read_wal = guidance._read_wal
+
+        def checkpoint(path, files, private):
+            peer.close()
+            return read_wal(path, files, private)
+
+        with (self.reg.allocation_lock(), self.reg.transaction(),
+              patch.object(guidance, "_read_wal", side_effect=checkpoint) as read):
+            with self.assertRaisesRegex(ValueError, "resource already occupied"):
+                self.reg.occupied(None, ["device"])
+            read.assert_called_once()
+        self.assertEqual(list(peer.root.iterdir()), [peer.path])
+
+    def test_peer_snapshot_repeated_changes_fail_closed(self):
+        peer = self.open_registry(profile="WORK")
+        peer.close()
+        files = guidance._files(peer.path)
+        changed = dict(files)
+        device, inode, modified, created, size = files[""]
+        changed[""] = (device, inode, modified + 1, created, size)
+        with (self.reg.allocation_lock(), self.reg.transaction(),
+              patch.object(guidance, "_files", side_effect=[files, changed, files, changed]) as inspect):
+            with self.assertRaisesRegex(ValueError, "registry changed"):
+                self.reg.occupied(None, ["device"])
+            self.assertEqual(inspect.call_count, 4)
 
     def test_finding_links_and_severity_are_immutable_after_reopen(self):
         self.db.execute("INSERT INTO findings(id,task_id,severity,details) VALUES('issue','AL-001','major',?)",

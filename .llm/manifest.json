@@ -64,6 +64,27 @@
       ]
     },
     {
+      "id": "device-routes",
+      "path": "examples/routes.device.json",
+      "title": "Device routing example",
+      "summary": "Reusable T3 child model choices for Astra, Neon and Luna.",
+      "related": [
+        "roles",
+        "readme"
+      ]
+    },
+    {
+      "id": "execution-modes-plan",
+      "path": "docs/plans/20261230-execution-modes.md",
+      "title": "Execution modes, autonomous review and result verification",
+      "related": [
+        "plan",
+        "workflow",
+        "roles",
+        "recovery"
+      ]
+    },
+    {
       "id": "plan",
       "path": "docs/plans/20261229-pipeline.md",
       "title": "Implementation plan",

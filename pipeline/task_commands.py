@@ -1,7 +1,9 @@
 """Argparse adapters. No Git writes or implicit host calls."""
 import argparse
 import json
+import os
 from pathlib import Path
+import stat
 
 from . import config, lifecycle as life, receipts, recovery, reviews, settings
 from .artifacts import read_artifact, snapshot_changes, write_artifact
@@ -13,6 +15,39 @@ def _acceptance(raw):
     if not isinstance(value, dict):
         raise ValueError("expected acceptance object")
     return value
+
+
+def _routes_file(path):
+    # Check the opened descriptor, and never wait for a writer on a FIFO.
+    def opener(name, flags):
+        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+    limit = 64 * 1024
+    with open(path, "rb", opener=opener) as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise argparse.ArgumentTypeError("expected a regular file")
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise argparse.ArgumentTypeError("route file exceeds 64 KiB")
+    try:
+        profile = receipts.parse(data.decode("utf-8"))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected valid UTF-8 JSON with unique keys") from exc
+    if (not isinstance(profile, dict) or profile.keys() - {"roles", "presets"}
+            or not isinstance(profile.get("roles"), dict) or not profile["roles"]
+            or not isinstance(profile.get("presets", {}), dict)):
+        raise argparse.ArgumentTypeError("expected nonempty roles and optional presets only")
+    return profile
+
+
+def _new(registry, *, routes, routes_file, route_source, **options):
+    if routes_file is not None:
+        if not route_source:
+            raise ValueError("--routes-file requires --route-source")
+        routes = dict(routes_file, approved=True, source=route_source)
+    elif route_source is not None:
+        raise ValueError("--route-source requires --routes-file")
+    return life.new(registry, routes=routes, **options)
 
 
 def _config(registry, args):
@@ -143,15 +178,18 @@ def register(subparsers, *, discover=None):
 
     identity = ("task_id", "owner", "generation")
     session_keys = ("thread_id", "environment_id", "ttl")
-    parser = command("new", _call(life.new, "path", "goal", "owner", "mode", "base", "dependent",
+    parser = command("new", _call(_new, "path", "goal", "owner", "mode", "base", "dependent",
                                   "integration", "resources", "allowed_resources", "constraints",
                                   "budgets", "restrictions", "acceptance", "review_policy", "plan", "items",
-                                  "routes", "benchmark", *session_keys), task=False)
+                                  "routes", "routes_file", "route_source", "benchmark", *session_keys), task=False)
     parser.add_argument("path", type=Path)
     parser.add_argument("--goal", required=True)
     parser.add_argument("--mode", default="full")
     parser.add_argument("--review-policy", choices=reviews.POLICIES, default="strict")
-    parser.add_argument("--routes", type=_acceptance, help="Task-specific approval, source and role presets")
+    routes = parser.add_mutually_exclusive_group()
+    routes.add_argument("--routes", type=_acceptance, help="Task-specific approval, source and role presets")
+    routes.add_argument("--routes-file", type=_routes_file, metavar="PATH", help="Reusable JSON route profile")
+    parser.add_argument("--route-source", metavar="REF", help="Task approval reference for --routes-file")
     parser.add_argument("--benchmark", action="store_true", help="Lock benchmark to the default routes")
     parser.add_argument("--base")
     parser.add_argument("--dependent", action="store_true")

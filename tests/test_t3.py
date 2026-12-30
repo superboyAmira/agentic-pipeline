@@ -27,7 +27,89 @@ def capabilities():
                            provider("opencode", "opencode/deepseek-v4.1-flash-free", variant="high")])
 
 
+def custom_catalog():
+    catalog = capabilities()
+    luna = dict(providerInstanceId="codex", model="gpt-6-luna",
+                options=dict(reasoningEffort="medium", serviceTier="default"))
+    native = dict(providerInstanceId="fixture", model="fixture/model", options=dict(thinking=True))
+    catalog["providers"][0]["models"].append(dict(
+        id=luna["model"], options=[dict(id=k, values=[v]) for k, v in luna["options"].items()]))
+    catalog["providers"].append(dict(providerInstanceId="fixture", driverKind="fixture",
+                                     canRunChildTask=True, canRunCrossProviderChildTask=True,
+                                     runtimeModes=["auto"], models=[dict(id=native["model"], options=[
+                                         dict(id="thinking", values=[True, False])])]))
+    return catalog, luna, native
+
+
 class Routing(unittest.TestCase):
+    def test_neon_high_execution_id_is_specific_to_the_native_route(self):
+        target = dict(providerInstanceId="antigravity", model="gemini-4-neon",
+                      options={"thought_level": "high"})
+        executed = "gemini-4-neon-high"
+        observed = dict(target, executedModel=executed)
+        self.assertEqual(t3.validate_observed(target, observed), executed)
+        self.assertEqual(t3.validate_observed(target, dict(target, executedModel=target["model"])),
+                         target["model"])
+        self.assertIsNone(t3.validate_observed(target, target))
+        for change in (dict(providerInstanceId="other"), dict(driverKind="other"),
+                       dict(model="other"), dict(options={"thought_level": "medium"})):
+            pin = dict(target, **change)
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "executedModel"):
+                t3.validate_observed(pin, dict(pin, executedModel=executed))
+        for change in (dict(model=executed), dict(executedModel="gemini-4-neon-xhigh"),
+                       dict(options={"thought_level": "low"})):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                t3.validate_observed(target, dict(observed, **change))
+
+    def test_custom_review_launch_and_luna_metadata(self):
+        catalog, luna, native = custom_catalog()
+        for target in (luna, native):
+            result = t3.launch("quality", "id", catalog, target=target)
+            self.assertEqual(result["target"], target)
+            self.assertEqual(result["runtimeMode"], "auto")
+            self.assertEqual(result["interactionMode"], "plan")
+            observed = dict(target, executedModel=target["model"],
+                            options=dict(target["options"], cyberAccessProgram="standard"))
+            if target == luna:
+                self.assertEqual(t3.validate_observed(target, observed), target["model"])
+                observed["options"]["cyberAccessProgram"] = "other"
+            with self.assertRaises(ValueError):
+                t3.validate_observed(target, observed)
+            with self.assertRaises(ValueError):
+                t3.launch("parent", "id", catalog, target=target)
+
+    def test_custom_catalog_requires_exact_native_provider_and_typed_options(self):
+        catalog, _, target = custom_catalog()
+        for value in (True, False):
+            pin = dict(target, options=dict(thinking=value))
+            self.assertEqual(t3.launch("docs", "id", catalog, target=pin)["target"], pin)
+            for wrong in (int(value), str(value), not value, None):
+                with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                    t3.validate_observed(pin, dict(pin, options=[dict(id="thinking", value=wrong)]))
+        for change in (dict(model="absent"), dict(providerInstanceId="other"), dict(driverKind="fixture"),
+                       dict(options={"thinking": 1}), dict(options={"thinking": "true"}), dict(options=[])):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                t3.launch("docs", "id", catalog, target=dict(target, **change))
+        for change in (dict(driverKind="alias"), dict(runtimeModes=["other"]), dict(canRunChildTask=1),
+                       dict(canRunCrossProviderChildTask=False)):
+            bad, _, _ = custom_catalog()
+            bad["providers"][-1].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                t3.launch("quality", "id", bad, target=target)
+        for values in ([1], [True, True], ["true"], [False], None):
+            catalog["providers"][-1]["models"][0]["options"][0]["values"] = values
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                t3.launch("docs", "id", catalog, target=target)
+
+    def test_custom_catalog_cannot_grant_access(self):
+        catalog, _, target = custom_catalog()
+        for name in ("permissionMode", "runtime-mode", "interaction_mode", "sandbox", "fullAccess",
+                     "approvalPolicy", "cyberAccessProgram", "apiKey", "api.key", "allowedTools",
+                     "network", "readOnly", "agent", "dangerouslySkipPermissions"):
+            catalog["providers"][-1]["models"][0]["options"] = [dict(id=name, values=[True])]
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                t3.launch("quality", "id", catalog, target=dict(target, options={name: True}))
+
     def test_terminal_status_requires_native_evidence(self):
         for requested, native in (("completed", "completed"), ("partial", "completed"),
                                   ("failed", "failed"), ("failed", "interrupted"), ("cancelled", "cancelled")):

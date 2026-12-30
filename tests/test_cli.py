@@ -2,6 +2,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 from pipeline import cli, dispatch
 from tests.test_dispatch import PipelineFixture
@@ -18,7 +19,6 @@ class CliTests(PipelineFixture):
         return json.loads((err if code == 2 else out).getvalue())
 
     def test_typed_routes_and_isolated_suite_cli(self):
-        from unittest.mock import patch
         with patch("sys.stdin", StringIO(json.dumps(capabilities()))):
             self.assertTrue(self.command("providers", "--capabilities", "-")["parent"]["available"])
         self.command("providers", "--capabilities", '{"providers":[],"providers":[]}', code=2)
@@ -32,6 +32,77 @@ class CliTests(PipelineFixture):
         self.command(*new, "--routes", routes, "--benchmark", code=2)
         self.command(*new, "--routes", routes)
         self.assertEqual(self.command("requirements", self.task)["routing_v1"]["approval"]["source"], "grant-1")
+
+    def test_route_file_freezes_builtin_preset_and_separate_task_approval(self):
+        path = self.home / "routes.json"
+        path.write_bytes(b'{"roles":{"research":{"primary":"astra"}}}'.ljust(64 * 1024))
+        new = ("new", self.root, "--owner", "one", "--goal", "pin",
+               "--routes-file", path, "--route-source", "grant-2")
+        for fixed in (("--benchmark",), ("--mode", "eval")):
+            self.command(*new, *fixed, code=2)
+        self.assertFalse(self.command("tasks"))
+        self.command(*new)
+        stored = self.command("requirements", self.task)["routing_v1"]
+        self.assertEqual(stored["approval"]["source"], "grant-2")
+        self.assertEqual(stored["roles"]["research"]["primary"], stored["parent"])
+        self.assertEqual(stored["roles"]["research"]["access"], "read-only")
+        path.write_text('{"roles":{"research":{"primary":"flash"}}}')
+        self.assertEqual(self.command("requirements", self.task)["routing_v1"], stored)
+
+    def test_route_file_requires_unambiguous_approval(self):
+        path = self.home / "routes.json"
+        profile = dict(roles={"research": {"primary": "astra"}})
+        path.write_text(json.dumps(profile))
+        inline = json.dumps(dict(profile, approved=True, source="inline"))
+        new = ("new", self.root, "--owner", "one", "--goal", "pin")
+        for options in (("--routes-file", path), ("--route-source", "grant"),
+                        ("--routes-file", path, "--route-source", ""),
+                        ("--routes", inline, "--route-source", "grant"),
+                        ("--routes", inline, "--routes-file", path, "--route-source", "grant")):
+            with self.subTest(options=options):
+                self.command(*new, *options, code=2)
+        for extra in ({"approved": False}, {"source": "file"}, {"access": "scoped-write"}):
+            with self.subTest(extra=extra):
+                path.write_text(json.dumps({**profile, **extra}))
+                self.command(*new, "--routes-file", path, "--route-source", "grant", code=2)
+        path.write_text('{"roles":{"research":{"primary":"astra","access":"scoped-write"}}}')
+        self.command(*new, "--routes-file", path, "--route-source", "grant", code=2)
+        self.assertFalse(self.command("tasks"))
+
+    def test_provider_preview_forwards_only_explicit_profile(self):
+        path = self.home / "routes.json"
+        profile = dict(presets={}, roles={"research": {"primary": "astra"}})
+        path.write_text(json.dumps(profile))
+        catalog = capabilities()
+        providers = ("providers", "--capabilities", json.dumps(catalog))
+        with patch("pipeline.routing.diagnostics", return_value={"preview": True}) as diagnostics:
+            self.command(*providers)
+            diagnostics.assert_called_once_with(catalog)
+            diagnostics.reset_mock()
+            self.assertTrue(self.command(*providers, "--routes-file", path)["preview"])
+            diagnostics.assert_called_once_with(catalog, profile)
+        self.command(*providers, "--routes-file", path, "--route-source", "grant", code=2)
+
+    @patch("pipeline.routing.diagnostics", return_value={})
+    def test_route_file_rejects_nonregular_oversize_and_invalid_input(self, diagnostics):
+        path = self.home / "routes.json"
+        valid = b'{"roles":{"research":{"primary":"astra"}}}'
+        providers = ("providers", "--capabilities", json.dumps(capabilities()), "--routes-file")
+        path.write_bytes(valid)
+        link = self.home / "link.json"
+        link.symlink_to(path)
+        for invalid in (link, self.home, self.home / "missing", ""):
+            with self.subTest(path=invalid):
+                self.command(*providers, invalid, code=2)
+        for data in (b"", b"null", b"[]", b"{}", b'{"roles":{}}', b'{"roles":null}',
+                     b'{"roles":{"research":{"primary":"astra","primary":"flash"}}}',
+                     valid[:-1] + b',"presets":null}', valid[:-1] + b',"extra":true}',
+                     valid[:-1] + b',"approved":true}', valid[:-1] + b',"source":"file"}',
+                     valid[:-1], valid + b"\\xff", valid.ljust(64 * 1024 + 1)):
+            with self.subTest(prefix=data[:80], size=len(data)):
+                path.write_bytes(data)
+                self.command(*providers, path, code=2)
+        diagnostics.assert_not_called()
 
     def setup_task(self, mode="quick"):
         return self.command("new", self.root, "--goal", "Test discovery", "--owner", "one", "--mode", mode)
@@ -247,7 +318,6 @@ class CliTests(PipelineFixture):
         self.assertEqual(self.git("status", "--porcelain"), "")
 
     def test_structured_receipt_and_metering_commands(self):
-        from unittest.mock import patch
         self.setup_task()
         self.step("4")
         item = self.command("batch", self.task)[0]["item_id"]
@@ -274,7 +344,6 @@ class CliTests(PipelineFixture):
             self.assertFalse(self.command("metering", "disable")["enabled"])
 
     def test_resume_accepts_stdin_job_evidence_after_launch_crash(self):
-        from unittest.mock import patch
         self.setup_task()
         self.step("4")
         job = self.reserve()

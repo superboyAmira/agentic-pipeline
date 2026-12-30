@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -27,15 +28,16 @@ FILES = (NAME, "pipeline.zip", "LICENSE", *("skill/" + doc for doc in DOCS))
 VERSION = re.compile(r"v1-[0-9a-f]{64}")
 MARKER = b"agentic-pipeline T3 installer v1\n"
 # Pin imports to the resolved release even if another install switches current.
-LAUNCHER = b"""#!/bin/sh
-exec python3 -I -B -S -c '
+# A fresh T3 shell may resolve python3 to an older system interpreter.
+LAUNCHER = f"""#!/bin/sh
+exec {shlex.quote(sys.executable)} -I -B -S -c '
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(sys.argv.pop(1)).resolve(strict=True).with_name("pipeline.zip")))
 from pipeline.cli import main
 sys.exit(main())
 ' "$0" "$@"
-"""
+""".encode()
 
 
 def regular(path):

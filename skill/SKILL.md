@@ -28,7 +28,9 @@ ap requirements AL-007
 chosen name. It opens no peer database. Do not infer access from a name.
 With a fresh authorized host catalog, run
 `printf '%s' "$caps" | ap providers --capabilities -`. Check `parent.available`
-and each required preset's `available` and diagnostic `reason`. No CLI
+and each required preset's `available` and diagnostic `reason`. For a user-selected
+JSON profile add `--routes-file "$routes"` to the providers command. Inspect
+all effective primary and fallback targets before creation. No CLI
 command discovers live models, changes settings or delegates to T3.
 
 These commands inspect state. In a fresh chat, "resume AL-007" or
@@ -86,7 +88,7 @@ OpenCode reader, prepare the changed-file list and scoped, sanitized
 evidence as described in roles.md. Require native Read, Glob and Grep
 only within the checkout, no shell or command execution, and a partial
 result if evidence is insufficient. Read roles.md before choosing
-`new --routes`. Use `new --benchmark` for fixed benchmarks.
+`new --routes` or `new --routes-file PATH --route-source REF`. Use `new --benchmark` for fixed benchmarks.
 Workflow eval and benchmark runs lock default routes. No override or
 fallback applies. Do not change roles or budgets on takeover.
 

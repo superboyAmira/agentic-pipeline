@@ -168,6 +168,18 @@ for suffix in ("", "-wal", "-shm"):
 """
 
 
+class _SnapshotChanged(ValueError):
+    """The same registry changed during a snapshot read."""
+
+
+def _check_snapshot(path, files, private):
+    current = _files(path, private=private)
+    if current[""][:2] != files[""][:2]:
+        raise ValueError("registry changed, retry next")
+    if current != files:
+        raise _SnapshotChanged("registry changed, retry next")
+
+
 def _read_wal(path, files, private):
     from .artifacts import _directory
 
@@ -178,6 +190,7 @@ def _read_wal(path, files, private):
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     base, log, index = (files[suffix][-1] for suffix in ("", "-wal", "-shm"))
     if result.returncode or len(result.stdout) != base + log + index:
+        _check_snapshot(path, files, private)
         raise ValueError("registry changed, retry next")
     return _wal_image(result.stdout[:base], result.stdout[base:base+log], result.stdout[base+log:])
 
@@ -191,6 +204,7 @@ def _snapshot(path, *, private):
     with closing(sqlite3.connect(uri, uri=True)) as db:
         if active:
             if "-shm" not in files or not hasattr(db, "deserialize"):
+                _check_snapshot(path, files, private)
                 raise ValueError("live registry snapshot unavailable")
             image = _read_wal(path, files, private)
             # SQLite deserialize only accepts rollback-format images.
@@ -201,8 +215,7 @@ def _snapshot(path, *, private):
         db.execute("PRAGMA temp_store=MEMORY")
         db.execute("BEGIN")
         yield db
-        if files != _files(path, private=private):
-            raise ValueError("registry changed, retry next")
+        _check_snapshot(path, files, private)
 
 
 def occupancy(measurement, session, window, now):

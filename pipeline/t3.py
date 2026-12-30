@@ -1,6 +1,8 @@
 """Pure T3 launch contracts. The caller persists the request before dispatch."""
 import re
 
+from .privacy import REDACTED, redact
+
 
 _ASTRA = ("codex", "gpt-6.3-astra", {"reasoningEffort": "high", "serviceTier": "default"})
 _FLASH = ("opencode", "opencode/deepseek-v4.1-flash-free", {"variant": "high"})
@@ -11,6 +13,11 @@ _REVIEWERS = _INDEPENDENT | {
     "quality", "documentation", "simplification", "smells",
 }
 _SUPPORT = {"support", "cheap", "bootstrap", "research"}
+_RESTRICTED_OPTION = re.compile(
+    r"access|approval|permission|sandbox|runtime|interaction|isolation|bypass|unsafe|autoaccept|"
+    r"workspace|allowlist|allowedtools|network|systemprompt|dangerous|yolo|apikey|privatekey|"
+    r"^(?:mode|role|agent|driverkind|providerinstanceid|model|auto|tools|auth|env|write|readonly)$"
+)
 RUN_IDS = ("childRunId", "latestTerminalRunId", "runId")
 _PENDING = ("hasPendingQuestion", "hasPendingApproval", "waitTimedOut", "timedOut")
 SETTLEMENT_FIELDS = {"workState", "hasPendingChildRuns", "latestTerminalStatus",
@@ -27,8 +34,6 @@ def _one(entries, key, value):
 
 
 def _options(raw):
-    if isinstance(raw, dict):
-        return raw
     if isinstance(raw, list):
         options = {}
         for item in raw:
@@ -36,8 +41,29 @@ def _options(raw):
                     or "value" not in item or item["id"] in options):
                 raise ValueError("invalid or duplicate T3 option")
             options[item["id"]] = item["value"]
-        return options
-    raise ValueError("missing T3 options")
+        raw = options
+    if not isinstance(raw, dict) or any(type(v) not in (str, bool) for v in raw.values()):
+        raise ValueError("invalid T3 options")
+    return raw
+
+
+def _route(target):
+    """Validate a child target before storing it or binding it to a catalog."""
+    if (not isinstance(target, dict) or set(target) != {"providerInstanceId", "model", "options"}
+            or not isinstance(target["options"], dict) or redact(target) != target):
+        raise ValueError("invalid pinned target")
+    provider, model = target["providerInstanceId"], target["model"]
+    options = _options(target["options"])
+    for field in (provider, model):
+        if (not isinstance(field, str) or not field or not field.isprintable()
+                or any(c.isspace() for c in field) or REDACTED in field):
+            raise ValueError("invalid T3 identifier")
+    for name, value in options.items():
+        if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]*", name)
+                or _RESTRICTED_OPTION.search(re.sub(r"[_.-]", "", name.lower()))
+                or isinstance(value, str) and (not value.strip() or not value.isprintable() or REDACTED in value)):
+            raise ValueError("invalid T3 target option")
+    return provider, model, options.copy()
 
 
 def validate_observed(target: dict, observed: dict) -> str | None:
@@ -48,20 +74,25 @@ def validate_observed(target: dict, observed: dict) -> str | None:
         if not target.get(key) or observed.get(key) != target[key]:
             raise ValueError(f"T3 route mismatch: {key}")
     executed = observed.get("executedModel")
-    if executed is not None and executed != target["model"]:
-        raise ValueError("T3 route mismatch: executedModel")
     driver = target.get("driverKind", target["providerInstanceId"])
     if "driverKind" in observed and observed["driverKind"] != driver:
         raise ValueError("T3 driver mismatch")
     options = _options(observed.get("options")).copy()
     expected = _options(target.get("options"))
-    # Astra can report host metadata in both inherited and observed options.
-    if ((target["providerInstanceId"], target["model"]) == _ASTRA[:2]
+    # Codex can report host metadata in both inherited and observed options.
+    if (target["providerInstanceId"] == "codex"
             and "cyberAccessProgram" not in expected
             and options.get("cyberAccessProgram") == "standard"):
         del options["cyberAccessProgram"]
     if options != expected:
         raise ValueError("T3 options mismatch")
+    # Antigravity includes the thought level in the execution ID only.
+    if executed is not None and executed != target["model"]:
+        if not (driver == target["providerInstanceId"] == "antigravity"
+                and target["model"] == "gemini-4-neon"
+                and expected == {"thought_level": "high"}
+                and executed == "gemini-4-neon-high"):
+            raise ValueError("T3 route mismatch: executedModel")
     return executed
 
 
@@ -120,7 +151,8 @@ def _bind(route, capabilities):
     selected = _one(entry.get("models"), "id", model)
     for name, value in options.items():
         values = _one(selected.get("options"), "id", name).get("values")
-        if not isinstance(values, list) or values.count(value) != 1:
+        if (not isinstance(values, list) or any(type(v) not in (str, bool) for v in values)
+                or values.count(value) != 1):
             raise ValueError(f"unsupported T3 option {name}={value}")
     return {"providerInstanceId": provider, "model": model, "options": options.copy()}
 
@@ -152,13 +184,7 @@ def launch(role: str, request_id: str, capabilities: dict, *, full_access=False,
     else:
         if role == "parent":
             raise ValueError("invalid pinned T3 access")
-        for preset in (_ASTRA, _FLASH):
-            provider, model, options = preset
-            if target == dict(providerInstanceId=provider, model=model, options=options):
-                target = _bind(preset, capabilities)
-                break
-        else:
-            raise ValueError("unsupported pinned target")
+        target = _bind(_route(target), capabilities)
     return {
         "clientRequestId": request_id, "mode": "async", "isolation": "shared",
         "role": "review" if review else "research" if role in _SUPPORT else "implementation",

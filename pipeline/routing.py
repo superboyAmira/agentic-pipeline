@@ -1,4 +1,4 @@
-"""Closed T3 presets, immutable task consent and single-use failure evidence."""
+"""Validated T3 presets, immutable task consent and single-use failure evidence."""
 import json
 import re
 
@@ -14,50 +14,76 @@ REVIEWS = {"plan-review", "external-review", "testing", "implementation", "quali
            "documentation", "simplification", "smells"}
 
 
-def _target(name):
-    if not isinstance(name, str) or name not in PRESETS:
-        raise ValueError("unsupported T3 preset")
-    provider, model, options = PRESETS[name]
-    return dict(providerInstanceId=provider, model=model, options=options.copy())
+def resolve_profile(profile):
+    """Resolve a reusable child profile without granting task approval."""
+    if (not isinstance(profile, dict) or set(profile) not in ({"roles"}, {"roles", "presets"})
+            or not isinstance(profile["roles"], dict) or not profile["roles"]
+            or profile["roles"].keys() - WRITERS - READERS - REVIEWS
+            or not isinstance(profile.get("presets", {}), dict) or redact(profile) != profile):
+        raise ValueError("invalid child routing profile")
+    return _resolve(profile["roles"], profile.get("presets", {}))
 
 
-def freeze(mode, routes=None, benchmark=False):
-    fixed = mode == "eval" or benchmark
-    if type(benchmark) is not bool or fixed and routes is not None:
-        raise ValueError("fixed benchmark routes cannot be changed")
-    approved = {}
-    source = None
-    if routes is not None:
-        if (not isinstance(routes, dict) or set(routes) != {"approved", "source", "roles"}
-                or routes["approved"] is not True or not isinstance(routes["source"], str)
-                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", routes["source"])
-                or redact(routes) != routes or not isinstance(routes["roles"], dict)
-                or not routes["roles"] or routes["roles"].keys() - WRITERS - READERS - REVIEWS):
-            raise ValueError("expected explicit task route approval and source reference")
-        approved, source = routes["roles"], routes["source"]
+def _resolve(approved, presets):
+    targets = {name: dict(providerInstanceId=provider, model=model, options=options.copy())
+               for name, (provider, model, options) in PRESETS.items()}
+    for name, target in presets.items():
+        if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", name)
+                or name in PRESETS):
+            raise ValueError("invalid or reserved T3 preset")
+        provider, model, options = t3._route(target)
+        targets[name] = dict(providerInstanceId=provider, model=model, options=options)
+    used = set()
+
+    def resolve(name):
+        if not isinstance(name, str) or name not in targets:
+            raise ValueError("unsupported T3 preset")
+        used.add(name)
+        target = targets[name]
+        return dict(target, options=target["options"].copy())
+
     roles = {}
     for role in sorted(WRITERS | READERS | REVIEWS):
         default = "astra" if role in WRITERS or role == "external-review" else "flash"
         spec = approved.get(role, {"primary": default})
         if not isinstance(spec, dict) or set(spec) not in ({"primary"}, {"primary", "fallback"}):
             raise ValueError("invalid role route")
-        entry = dict(primary=_target(spec["primary"]), runtimeMode="auto",
+        entry = dict(primary=resolve(spec["primary"]), runtimeMode="auto",
                      access="scoped-write" if role in WRITERS else "read-only")
         if "fallback" in spec:
-            entry["fallback"] = _target(spec["fallback"])
-            if spec["fallback"] == spec["primary"]:
+            entry["fallback"] = resolve(spec["fallback"])
+            if entry["fallback"] == entry["primary"]:
                 raise ValueError("fallback must be distinct")
         roles[role] = entry
+    if presets.keys() - used:
+        raise ValueError("unused T3 preset")
     authors = {roles[role][key]["model"] for role in WRITERS for key in ("primary", "fallback")
                if key in roles[role]} | {t3._ASTRA[1]}
     for role in REVIEWS:
         if roles[role].get("fallback", {}).get("model") in authors:
             raise ValueError("independent fallback cannot use author model")
-    return dict(mode=mode, fixed=fixed, parent=_target("astra"), roles=roles,
-                approval=dict(source=source, roles=sorted(approved)) if approved else None)
+    return targets, roles
 
 
-def diagnostics(capabilities):
+def freeze(mode, routes=None, benchmark=False):
+    fixed = mode == "eval" or benchmark
+    if type(benchmark) is not bool or fixed and routes is not None:
+        raise ValueError("fixed benchmark routes cannot be changed")
+    approval = None
+    if routes is None:
+        targets, roles = _resolve({}, {})
+    else:
+        if (not isinstance(routes, dict) or routes.get("approved") is not True
+                or not isinstance(routes.get("source"), str)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", routes["source"])
+                or redact(routes["source"]) != routes["source"]):
+            raise ValueError("expected explicit task route approval and source reference")
+        targets, roles = resolve_profile({k: v for k, v in routes.items() if k not in ("approved", "source")})
+        approval = dict(source=routes["source"], roles=sorted(routes["roles"]))
+    return dict(mode=mode, fixed=fixed, parent=targets["astra"], roles=roles, approval=approval)
+
+
+def diagnostics(capabilities, profile=None):
     """Return only allowlisted fields. A catalog is never an authorization."""
     def check(fn, *args):
         try:
@@ -68,9 +94,10 @@ def diagnostics(capabilities):
 
     if not isinstance(capabilities, dict):
         raise ValueError("expected T3 catalog")
+    targets, roles = _resolve({}, {}) if profile is None else resolve_profile(profile)
     return dict(parent=check(t3.validate_parent, capabilities),
-                providers={k: dict(target=_target(k), **check(t3._bind, v, capabilities))
-                           for k, v in PRESETS.items()}, defaults=freeze("full")["roles"])
+                providers={k: dict(target=v, **check(t3._bind, t3._route(v), capabilities))
+                           for k, v in targets.items()}, defaults=roles)
 
 
 def select(policy, role, fallback_for):

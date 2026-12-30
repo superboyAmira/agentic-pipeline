@@ -73,6 +73,48 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse((self.product / "personal").exists())
         self.assertEqual([p.name for p in self.cwd.iterdir()], ["pipeline.py"])
 
+    def test_launcher_uses_install_interpreter_when_t3_path_changes(self):
+        self.install()
+        shadow = self.cwd / "python3"
+        shadow.write_text("#!/bin/sh\nexit 42\n")
+        shadow.chmod(0o700)
+        self.env["PATH"] = str(self.cwd) + os.pathsep + self.env["PATH"]
+        self.assertTrue(json.loads(self.invoke(self.cli, "doctor"))["ok"])
+
+    def test_device_routes_preview_and_creation_outside_distribution(self):
+        from tests.test_t3 import capabilities
+
+        self.install()
+        profile = self.cwd / "my routes.json"
+        shutil.copyfile(SOURCE / "examples/routes.device.json", profile)
+        catalog = capabilities()
+        catalog["providers"].pop()  # No OpenCode required by this profile.
+        catalog["providers"][0]["models"].append(dict(id="gpt-6-luna", options=[
+            dict(id="reasoningEffort", values=["medium"]), dict(id="serviceTier", values=["default"])]))
+        catalog["providers"].append(dict(
+            providerInstanceId="antigravity", driverKind="antigravity", canRunChildTask=True,
+            canRunCrossProviderChildTask=True, runtimeModes=["auto"], models=[
+                dict(id="gemini-4-neon", options=[dict(id="thought_level", values=["high"])])]))
+        report = json.loads(self.invoke(self.cli, "providers", "--routes-file", profile,
+                                        "--capabilities", json.dumps(catalog)))
+        self.assertFalse(self.product.exists())
+        for preset in ("astra", "luna", "neon"):
+            self.assertTrue(report["providers"][preset]["available"])
+        repo = self.cwd / "project"
+        self.invoke("git", "init", "-q", repo)
+        self.invoke("git", "-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "commit", "-qm", "initial", "--allow-empty")
+        task = json.loads(self.invoke(self.cli, "new", repo, "--owner", "test", "--goal", "route test",
+                                      "--routes-file", profile, "--route-source", "task-1"))
+        profile.unlink()
+        policy = json.loads(self.invoke(self.cli, "requirements", task["task_id"]))["routing_v1"]
+        self.assertEqual(policy["roles"], report["defaults"])
+        for role, spec in policy["roles"].items():
+            preset = ("astra" if role in {"implementer", "fixer", "external-review"} else
+                      "luna" if role in {"bootstrap", "research", "docs"} else "neon")
+            self.assertEqual(spec["primary"], report["providers"][preset]["target"], role)
+            self.assertEqual(spec["runtimeMode"], "auto")
+
     def test_upgrade_idempotence_and_manual_rollback(self):
         self.install()
         original = self.current.resolve()

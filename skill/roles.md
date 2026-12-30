@@ -12,7 +12,7 @@ honor the scope or route, stop before delegation. Defaults have no fallback.
 
 ## Route consent
 
-The only presets are `astra` and `flash`, exactly as in the table. Only an
+The built-in presets are `astra` and `flash`, as in the table. Only an
 explicit user grant for this task may change a child route. Record a short
 nonsecret approval reference with the exact approved roles at creation.
 For example, only when the grant covers the implementation files, both
@@ -30,16 +30,62 @@ ap new "$PWD" --goal "$goal" --owner "$owner" --mode full \
 
 Replace the reference with the actual evidence ID. A declared grant is a
 parent attestation. Verify it against the user instruction. Omit `fallback`
-unless separately approved. No arbitrary options, inherited access, parent
-override, runtime change or unlisted role is supported. A new task cannot
-inherit another task's grant. A catalog error, missing option or unavailable
+unless separately approved. Use only approved model settings. Inherited
+access, parent overrides, runtime changes and unlisted roles are prohibited.
+A new task cannot inherit another task's grant. A catalog error, missing option or unavailable
 primary blocks that launch. Never make a speculative substitution.
+
+### Reusable file
+
+Use a regular UTF-8 JSON file up to 64 KiB. Never load a project file
+implicitly. A profile contains a nonempty `roles` object and optionally
+`presets`. Each role needs a `primary` preset and can have a distinct
+`fallback`. Reference every custom preset at least once. Several roles may
+share one preset. The names `astra` and `flash` are reserved. For example, these two child roles share one custom target.
+
+```json
+{
+  "presets": {
+    "support": {
+      "providerInstanceId": "codex",
+      "model": "gpt-6-luna",
+      "options": {"reasoningEffort": "medium", "serviceTier": "default"}
+    }
+  },
+  "roles": {
+    "bootstrap": {"primary": "support"},
+    "research": {"primary": "support", "fallback": "astra"}
+  }
+}
+```
+
+Choose exact native provider, model and option IDs from T3. The provider
+instance ID must match its driver kind. Use string or boolean option
+values. Never put secrets, access flags, `approved` or `source` in the file.
+Inspect the user-selected file and verify the current task's grant covers
+each listed role, provider and fallback. Set `approval_ref` to its reference.
+Supply either the file or the inline `--routes` object. Inline routes accept
+the same `presets` and `roles` alongside `approved` and `source`.
+
+```bash
+printf '%s' "$caps" | ap providers --capabilities - --routes-file "$routes"
+ap new "$PWD" --goal "$goal" --owner "$owner" --mode full \
+  --thread-id "$thread_id" --environment-id "$environment_id" \
+  --routes-file "$routes" --route-source "$approval_ref"
+```
+
+Check `defaults` in the preview and compare it with `routing_v1.roles` in
+`ap requirements "$id"` before dispatch. The registry stores resolved
+targets and the source reference. Resume uses that snapshot even if the
+file is edited or removed. Omit routing flags for default choices. Eval
+and benchmark tasks reject overrides. The parent stays on Astra High.
+Every child uses auto and the role's original interaction mode.
 
 ## Launch and typed host transfer
 
 1. Call `orchestrator_capabilities` before the first delegation in this
    thread. Use actual structured catalog data including inherited provider,
-   model and options. Check both providers, child and cross-provider
+   model and options. Check each required provider, child and cross-provider
    support, model options, runtime, constraints and environment. After a
    catalog error refresh once. Keep only needed provider and model records
    if the catalog is large. Preserve each provider's `runtimeModes` when
@@ -110,9 +156,12 @@ mutate dispatch --host-workspace "$host_workspace" --role quality --capabilities
 ```
 
 Map observed providerInstanceId, model, options and any executedModel from
-host data, never from requested settings. Standard Astra host metadata
+host data, never from requested settings. Standard Codex host metadata
 `cyberAccessProgram=standard` is allowed. Missing executed model remains
 unknown. Conflicts or missing route evidence block acceptance.
+For Antigravity `gemini-4-neon` with `thought_level=high`, preserve T3's
+`executedModel` verbatim. The adapter recognizes `gemini-4-neon-high`
+only as the execution ID for that route. Keep the catalog ID for launch.
 
 ```bash
 printf '%s' "$terminal_json" | mutate receipt --request-id "$request" --status completed

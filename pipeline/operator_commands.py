@@ -3,7 +3,13 @@ import json
 from pathlib import Path
 
 from . import analytics, dashboard, evals, guidance, legacy, receipts, routing, t3
-from .task_commands import _call
+from .task_commands import _call, _routes_file
+
+
+def _providers(_, args):
+    if args.routes_file is None:
+        return routing.diagnostics(args.capabilities)
+    return routing.diagnostics(args.capabilities, args.routes_file)
 
 
 def discover(registry, args):
@@ -52,9 +58,10 @@ def register(subparsers):
         parser.add_argument("--database", type=Path, help="Explicit read-only T3 SQLite projection")
 
     command("profiles", None)
-    parser = command("providers", lambda _, args: routing.diagnostics(args.capabilities))
+    parser = command("providers", _providers)
     parser.add_argument("--capabilities", required=True,
                         type=lambda raw: receipts.read() if raw == "-" else receipts.parse(raw))
+    parser.add_argument("--routes-file", type=_routes_file, metavar="PATH", help="Preview a JSON route profile")
     parser = command("next", _call(guidance.next_action, "task_id", "view", "context", "window"))
     parser.add_argument("task_id")
     parser.add_argument("--view", choices=guidance.VIEWS, default="normal")

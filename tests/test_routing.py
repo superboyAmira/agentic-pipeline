@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from pipeline import cli, dispatch, lifecycle, receipts, routing
 from tests.test_dispatch import PipelineFixture
-from tests.test_t3 import capabilities, settled, task
+from tests.test_t3 import capabilities, custom_catalog, settled, task
 
 
 def consent(role="implementer", primary="astra", fallback="flash"):
@@ -36,6 +36,102 @@ class RouteTests(PipelineFixture):
         return self.invoke(dispatch.reserve, role="implementer", item_id=self.job["item_id"],
                            files=["source"], capabilities=capabilities(),
                            fallback_for=(job or self.job)["request_id"], **extra)
+
+    def test_profile_matches_frozen_roles_and_diagnostics(self):
+        catalog, luna, native = custom_catalog()
+        profile = dict(presets={"luna": luna, "native": native},
+                       roles={"quality": dict(primary="luna", fallback="native")})
+        targets, roles = routing.resolve_profile(profile)
+        self.assertEqual(set(targets), {"astra", "flash", "luna", "native"})
+        self.assertEqual(roles["quality"], dict(primary=luna, fallback=native,
+                                               access="read-only", runtimeMode="auto"))
+        defaults = routing.freeze("full")
+        self.assertEqual(roles, dict(defaults["roles"], quality=roles["quality"]))
+        routes = dict(profile, approved=True, source="device")
+        frozen = routing.freeze("full", routes)
+        self.assertEqual(frozen["roles"], roles)
+        self.assertEqual(frozen["parent"], defaults["parent"])
+        self.assertEqual(frozen["approval"], dict(source="device", roles=["quality"]))
+        for args in (dict(mode="eval"), dict(mode="full", benchmark=True)):
+            with self.assertRaises(ValueError):
+                routing.freeze(routes=routes, **args)
+        report = routing.diagnostics(catalog, profile)
+        self.assertEqual(report["defaults"], roles)
+        self.assertEqual(report["providers"], {k: dict(target=v, available=True) for k, v in targets.items()})
+        catalog["providers"][-1]["runtimeModes"] = ["other"]
+        unavailable = routing.diagnostics(catalog, profile)
+        self.assertFalse(unavailable["providers"]["native"]["available"])
+        self.assertEqual(unavailable["defaults"], roles)
+        luna["options"].clear()
+        targets["native"]["options"].clear()
+        self.assertEqual(roles, frozen["roles"])
+
+    def test_reject_invalid_profiles_and_effective_duplicates(self):
+        _, luna, native = custom_catalog()
+        profile = dict(presets={"luna": luna}, roles={"research": dict(primary="luna")})
+        for bad in (None, {}, dict(profile, roles={}), dict(profile, approved=True), dict(profile, source="other"),
+                    dict(profile, presets=None), dict(profile, roles={"parent": dict(primary="luna")}),
+                    dict(profile, roles={"research": dict(primary=["luna"])}),
+                    dict(profile, presets={"luna": luna, "unused": native}),
+                    dict(profile, presets={"luna": luna, "alias": luna},
+                         roles={"research": dict(primary="luna", fallback="alias")}),
+                    dict(profile, roles={"docs": dict(primary="luna"),
+                                         "testing": dict(primary="flash", fallback="luna")})):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                routing.resolve_profile(bad)
+        for name in ("astra", "flash", "", "two words", "secret"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                routing.resolve_profile(dict(presets={name: luna}, roles={"docs": dict(primary=name)}))
+        for bad in (None, {}, dict(luna, model=" "), dict(luna, providerInstanceId=1),
+                    dict(luna, runtimeMode="auto"), dict(luna, options=[]), dict(luna, options={"": True}),
+                    dict(luna, options=dict(variant=0)), dict(luna, options=dict(variant=[])),
+                    dict(luna, options=dict(variant="password=fixture")), dict(luna, options=dict(token="x")),
+                    dict(luna, options=dict(sandboxMode="other"))):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                routing.freeze("quick", dict(profile, approved=True, source="device", presets={"luna": bad}))
+
+    def test_neon_cancelled_receipt_uses_execution_id_without_changing_launch(self):
+        catalog = capabilities()
+        catalog["providers"].append(dict(
+            providerInstanceId="antigravity", driverKind="antigravity", canRunChildTask=True,
+            canRunCrossProviderChildTask=True, runtimeModes=["auto"], models=[
+                dict(id="gemini-4-neon", options=[dict(id="thought_level", values=["high"])])]))
+        neon = dict(providerInstanceId="antigravity", model="gemini-4-neon", options={"thought_level": "high"})
+        self.run_task(routes=dict(approved=True, source="device", presets={"neon": neon},
+                                  roles={"implementer": {"primary": "neon"}}))
+        self.begin("4")
+        item = dispatch.ready(self.registry, self.task)[0]["item_id"]
+        job = self.invoke(dispatch.reserve, role="implementer", item_id=item, files=["source"],
+                          capabilities=catalog)
+        self.assertEqual(job["launch"]["target"], neon)
+        self.submit(job, status="cancelled", changes={"executedModel": "gemini-4-neon-high"})
+
+    def test_custom_reservation_failure_and_typed_fallback_receipt(self):
+        catalog, luna, native = custom_catalog()
+        routes = dict(consent(primary="luna", fallback="native"), presets={"luna": luna, "native": native})
+        self.run_task(routes=routes)
+        self.begin("4")
+        item = dispatch.ready(self.registry, self.task)[0]["item_id"]
+
+        def reserve(caps, fallback_for=None):
+            return self.invoke(dispatch.reserve, role="implementer", item_id=item, files=["source"],
+                               capabilities=caps, fallback_for=fallback_for)
+
+        with self.assertRaises(ValueError):
+            reserve(capabilities())
+        job = reserve(catalog)
+        self.assertEqual(job["launch"]["target"], luna)
+        self.submit(job, changes=dict(options=dict(luna["options"], cyberAccessProgram="standard")))
+        self.discard(job)
+        with self.assertRaises(ValueError):
+            reserve(capabilities(), job["request_id"])
+        fallback = reserve(catalog, job["request_id"])
+        self.assertEqual(fallback["route_v1"]["primary"], luna)
+        self.assertEqual(fallback["launch"]["target"], native)
+        for changes in (dict(executedModel=None), dict(providerInstanceId="codex"), dict(options={"thinking": 1})):
+            with self.assertRaises(ValueError):
+                self.submit(fallback, "next", "completed", changes)
+        self.assertEqual(self.submit(fallback, "next", "completed")["status"], "completed")
 
     def test_catalog_and_profiles_are_private_read_only(self):
         def command(*args):

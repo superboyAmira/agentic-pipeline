@@ -1,0 +1,26 @@
+{
+  "presets": {
+    "neon": {
+      "providerInstanceId": "antigravity",
+      "model": "gemini-4-neon",
+      "options": {"thought_level": "high"}
+    },
+    "luna": {
+      "providerInstanceId": "codex",
+      "model": "gpt-6-luna",
+      "options": {"reasoningEffort": "medium", "serviceTier": "default"}
+    }
+  },
+  "roles": {
+    "bootstrap": {"primary": "luna"},
+    "research": {"primary": "luna"},
+    "docs": {"primary": "luna"},
+    "plan-review": {"primary": "neon"},
+    "testing": {"primary": "neon"},
+    "implementation": {"primary": "neon"},
+    "quality": {"primary": "neon"},
+    "documentation": {"primary": "neon"},
+    "simplification": {"primary": "neon"},
+    "smells": {"primary": "neon"}
+  }
+}

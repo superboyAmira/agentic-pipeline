@@ -334,16 +334,24 @@ class Registry:
 
     def peer_conflict(self, conflict):
         """Check only an existence predicate. Never merge peer data into this profile."""
-        from .guidance import _snapshot
+        from .guidance import _snapshot, _SnapshotChanged
+
+        def check(profile, path):
+            with _snapshot(path, private=True) as db:
+                if (db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION
+                        or db.execute("SELECT profile FROM metadata").fetchall() != [(profile,)]):
+                    raise ValueError("invalid registry for reservation check")
+                return conflict(db)
 
         try:
             for profile, path in self._other_registries():
-                with _snapshot(path, private=True) as db:
-                    if (db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION
-                            or db.execute("SELECT profile FROM metadata").fetchall() != [(profile,)]):
-                        raise ValueError("invalid registry for reservation check")
-                    if conflict(db):
-                        return True
+                try:
+                    occupied = check(profile, path)
+                except _SnapshotChanged:
+                    # The last peer connection can checkpoint after releasing allocation_lock.
+                    occupied = check(profile, path)
+                if occupied:
+                    return True
         except (OSError, sqlite3.Error) as exc:
             raise ValueError("cannot verify reservations") from exc
         return False
