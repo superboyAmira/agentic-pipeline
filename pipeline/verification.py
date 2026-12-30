@@ -4,8 +4,9 @@ from pathlib import Path
 import time
 from uuid import uuid4
 
-from . import checks, dispatch, lifecycle as life, settings, workspace
+from . import acceptance, checks, dispatch, lifecycle as life, reviews, settings, usage, workspace
 from .artifacts import read_artifact, write_artifact
+from .config import inventory_pins
 from .privacy import redact, safe_json
 
 
@@ -14,19 +15,25 @@ def unchanged(db, row):
         raise ValueError("concurrent transition, refresh evidence")
 
 
-def _capture(registry, task_id):
+def _capture(registry, task_id, inspect):
     row = life.state(registry.db, task_id)
-    current = life.inspect_bound(row)
+    current = inspect(row)
+    settings.check_pins(registry, row)
     layers = settings.load_layers(registry.db, row)
     config = settings.resolve_layers(row, layers)
+    settings.check_inventory(registry.db, task_id, config)
+    plan = dispatch.plan_id(registry, row) if row["plan_path"] else None
+    if plan:
+        read_artifact(registry, plan)
     unchanged(registry.db, row)
     proof = dict(task_id=task_id, run_id=row["run_id"], fingerprint=current["fingerprint"],
-                 head=current["head"], config=config["digest"])
-    return proof, config, current, settings.layers_digest(layers)
+                 head=current["head"], config=config["digest"], plan_id=plan,
+                 workspace_id=row["workspace_id"], layers=settings.layers_digest(layers))
+    return proof, config, current, proof["layers"]
 
 
-def snapshot(registry, task_id):
-    return _capture(registry, task_id)[0]
+def snapshot(registry, task_id, tree=None):
+    return _capture(registry, task_id, lambda row: life.bound_proof(row, tree=tree))[0]
 
 
 def _current_layers(db, row):
@@ -50,21 +57,41 @@ def _evidence(registry, task_id, artifact_id, kind):
     return read_artifact(registry, artifact_id)
 
 
-def require_green(registry, proof):
+def require_green(registry, proof, *, gate=False, position=None):
     latest = registry.db.execute("SELECT * FROM verifications WHERE task_id=? ORDER BY rowid DESC LIMIT 1",
                                  (proof["task_id"],)).fetchone()
     details = json.loads(latest["details"]) if latest else {}
     row = life.state(registry.db, proof["task_id"])
+    # Read-only dispatch supplies the workspace subset from its own concurrent input snapshot.
+    context = dict(workspace_id=row["workspace_id"], layers=_current_layers(registry.db, row),
+                   plan_id=dispatch.plan_id(registry, row) if row["plan_path"] else None)
+    if any(proof.get(key, value) != value for key, value in context.items()):
+        raise ValueError("fresh full parent verification required")
+    proof = {**proof, **context}
     if (not latest or latest["status"] != "pass" or latest["name"] != "full"
             or latest["exit_code"] != 0 or not latest["artifact_id"]
             or any(latest[k] != proof[k] for k in ("head", "fingerprint", "run_id"))
-            or details.get("layers") != _current_layers(registry.db, row)
+            or details.get("layers") != proof["layers"]
             or details.get("config") != proof["config"] or details.get("after") != proof):
+        raise ValueError("fresh full parent verification required")
+    # A guard rehashes the checkout. Ignored CI files and external artifacts
+    # can still change independently between the snapshot and this gate.
+    if context["plan_id"]:
+        read_artifact(registry, context["plan_id"])
+    if settings.checked_config(registry, row)["digest"] != proof["config"]:
         raise ValueError("fresh full parent verification required")
     result = json.loads(_evidence(registry, proof["task_id"], latest["artifact_id"], "check"))
     if (not isinstance(result, dict) or result.get("verification_id") != latest["id"]
             or result.get("status") != "pass" or result.get("green") is not True):
         raise ValueError("mismatched verification artifact")
+    saved = registry.db.execute("""SELECT details FROM events WHERE task_id=? AND run_id=?
+        AND kind='check_finished' AND json_extract(details,'$.verification_id')=?""",
+        (row["task_id"], row["run_id"], latest["id"])).fetchone()
+    if (not saved or json.loads(saved[0]) != details or details.get("status") != "pass"
+            or details.get("result_digest") != settings.layers_digest(result)):
+        raise ValueError("mismatched verification evidence")
+    if gate:
+        acceptance.require(result["acceptance"], position)
     return latest["id"]
 
 
@@ -101,6 +128,14 @@ def _verdict(result, name, config):
             return "fail"
         if spec.get("optional") and actual["status"] == "skipped":
             continue
+        inventory = actual.get("inventory")
+        runners = list(checks._runners(spec["cmd"]))
+        if bool(runners) != (inventory is not None):
+            return "fail"
+        if runners and (not checks.consistent(inventory, runners[0]) or inventory["failed"]):
+            return "fail"
+        if "inventory" in spec and acceptance.inventory_error(spec["inventory"], inventory):
+            return "fail"
         if actual["status"] != "pass" or actual["exit_code"] != 0:
             return "fail"
     return "pass"
@@ -108,10 +143,13 @@ def _verdict(result, name, config):
 
 def verify(registry, task_id, owner, generation, *, only=None, local=False):
     row = life.state(registry.db, task_id)
-    before, config, _, layers = _capture(registry, task_id)
+    before, config, _, layers = _capture(registry, task_id, life.bound_proof)
     key = uuid4().hex
     name = "local" if local else "partial" if only is not None else "full"
     event = dict(verification_id=key, name=name, config=before["config"], layers=layers)
+    pins = inventory_pins(config["steps"])
+    if pins:
+        event["inventory_pins"] = pins
     with life.guard(registry, task_id, owner, generation, kind="check_started", details=event,
                     expected_fingerprint=before["fingerprint"]) as (db, run):
         unchanged(db, row)
@@ -119,6 +157,8 @@ def verify(registry, task_id, owner, generation, *, only=None, local=False):
             raise ValueError("verification settings changed before check")
         dispatch.require_idle(db, task_id)
         no_check(db, run)
+        if pins:
+            life.protect_acceptance(db, row)
         db.execute("""INSERT INTO verifications(id,task_id,run_id,name,status,fingerprint,head,details)
                       VALUES(?,?,?,?,'running',?,?,?)""",
                    (key, task_id, run, name, before["fingerprint"], before["head"], safe_json(event)))
@@ -130,7 +170,7 @@ def verify(registry, task_id, owner, generation, *, only=None, local=False):
         status = _verdict(result, name, config)
         after_row = life.state(registry.db, task_id)
         try:
-            after, _, current, after_layers = _capture(registry, task_id)
+            after, _, current, after_layers = _capture(registry, task_id, life.inspect_bound)
         except (OSError, ValueError):
             after = current = after_layers = None
     except (Exception, KeyboardInterrupt):
@@ -144,8 +184,11 @@ def verify(registry, task_id, owner, generation, *, only=None, local=False):
         dispatch.require_idle(db, task_id)
         if before != after or layers != after_layers or layers != _current_layers(db, after_row):
             status = "stale"
+        result["acceptance"] = acceptance.report(row["details"].get("acceptance", {}), config, result,
+                                                  current=status != "stale")
         event.update(status=status, after=after)
         result.update(status=status, green=status == "pass", verification_id=key)
+        event["result_digest"] = settings.layers_digest(redact(result))
         artifact = write_artifact(registry, task_id, f"check-{key}.json", result, kind="check", db=db)
         db.execute("""UPDATE verifications SET status=?,artifact_id=?,exit_code=?,details=? WHERE id=?""",
                    (status, artifact["id"], {"pass": 0, "fail": 1}.get(status), safe_json(event), key))
@@ -155,8 +198,9 @@ def verify(registry, task_id, owner, generation, *, only=None, local=False):
 
 def accept(registry, task_id, owner, generation, *, item_id, reason):
     row = life.state(registry.db, task_id)
-    proof = snapshot(registry, task_id)
-    candidates = dispatch.ready(registry, task_id)
+    tree = []
+    proof = snapshot(registry, task_id, tree)
+    candidates = dispatch.ready(registry, task_id, tree)
     event = dict(item_id=item_id, reason=life._text(reason))
     with life.guard(registry, task_id, owner, generation, kind="accepted", details=event,
                     capture=True, expected_fingerprint=proof["fingerprint"]) as (db, _):
@@ -165,7 +209,12 @@ def accept(registry, task_id, owner, generation, *, item_id, reason):
         step = dispatch.active(db, task_id)
         if step["name"] != "4" or not any(i["item_id"] == item_id for i in candidates):
             raise ValueError("item not available for acceptance")
-        event["verification_id"] = require_green(registry, proof)
+        usage.require_routes(registry, task_id, item_id=item_id)
+        from . import workflow
+        workflow.require_findings(db, task_id, proof)
+        position = db.execute("SELECT position FROM work_items WHERE task_id=? AND id=?",
+                              (task_id, item_id)).fetchone()[0]
+        event["verification_id"] = require_green(registry, proof, gate=True, position=position)
         changed = db.execute("""UPDATE work_items SET status='accepted',accepted_at=?,details=?
             WHERE task_id=? AND step_id=? AND id=? AND status='completed' AND accepted_at IS NULL
             AND EXISTS (SELECT 1 FROM agents WHERE work_item_id=? AND step_id=? AND status='completed')""",
@@ -185,6 +234,7 @@ def require_index(registry, step, proof):
         raise ValueError("fresh review index required for this step")
     material = json.loads(_evidence(registry, proof["task_id"], index.get("artifact_id"), "index"))
     if (not isinstance(material, dict) or material.get("head") != proof["head"]
+            or "index_digest" in index and index["index_digest"] != settings.layers_digest(material)
             or any(material.get(key) != index["comparison_base"] for key in ("base", "commit"))
             or index.get("review_only", True) and not material.get("files")):
         raise ValueError("mismatched review index comparison")
@@ -216,7 +266,8 @@ def review_index(registry, task_id, owner, generation, *, impacts=(), comparison
     step = dispatch.active(registry.db, task_id)
     if step["name"] not in ("5", "6", "7", "8"):
         raise ValueError("expected review step")
-    proof = snapshot(registry, task_id)
+    tree = [] if row["details"].get("review_policy") and step["name"] == "5" else None
+    proof = snapshot(registry, task_id, tree)
     dispatch.require_idle(registry.db, task_id)
     require_green(registry, proof)
     base = _comparison_base(registry.db, row, proof["head"], comparison_base)
@@ -225,6 +276,9 @@ def review_index(registry, task_id, owner, generation, *, impacts=(), comparison
     prior = None
     if previous and previous["run_id"] == row["run_id"]:
         prior = json.loads(_evidence(registry, task_id, previous["artifact_id"], "index"))
+        if (all(previous.get(key) == value for key, value in proof.items())
+                and reviews.cosmetic_only(registry.db, step)):
+            raise ValueError("cosmetic suggestions do not require a new review index")
     index = checks.change_index(Path(row["path"]), base, previous=prior, impacts=impacts)
     review_only = row["mode"] == "review-only"
     if review_only and not index["files"]:
@@ -232,7 +286,9 @@ def review_index(registry, task_id, owner, generation, *, impacts=(), comparison
     if index["commit"] != base or proof != snapshot(registry, task_id):
         raise ValueError("stale comparison")
     index["head"] = proof["head"]
-    event = dict(proof, step_id=step["id"], comparison_base=base, review_only=review_only)
+    reviews.classify(registry, row, index, impacts, tree)
+    event = dict(proof, step_id=step["id"], comparison_base=base, review_only=review_only,
+                 risk=index.get("risk"), index_digest=settings.layers_digest(redact(index)))
     with life.guard(registry, task_id, owner, generation, kind="review_index", details=event,
                     expected_fingerprint=proof["fingerprint"]) as (db, run):
         unchanged(db, row)

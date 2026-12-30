@@ -59,7 +59,10 @@ def _thread(thread, environment, links):
         url = prefix + quote(thread, safe="")
     if (not isinstance(url, str) or redact(url) != url
             or not (_native_link(url, thread, environment)
-                    or re.fullmatch(r"t3(?:code)?://[a-zA-Z0-9._~:/?%&=+-]+", url))):
+                    or not environment and thread not in (".", "..")
+                    and re.fullmatch(r"[a-zA-Z0-9._~:+-]{1,256}", thread)
+                    and url in ("t3://thread/" + quote(thread, safe=""),
+                                "t3code://thread/" + quote(thread, safe="")))):
         return _text(thread)
     return f'<a rel="noreferrer" href="{escape(url)}">{_text(thread)}</a>'
 
@@ -77,6 +80,39 @@ def _cards(pairs):
         f"<div><dt>{_text(k)}</dt><dd>{_text(v)}</dd></div>" for k, v in pairs) + "</dl>"
 
 
+def _operations(task):
+    op = task["operations"]
+    limits = op["limits"]
+    usage = task["summary"]["usage"]
+    parts = [_cards([("Next action", task["next_action"]), ("Current owner", task["owner"]),
+                     ("Generation", task["generation"]), ("Active agents", op["active_agents"]),
+                     ("Pending", op["dispatch_pending"]), ("Retries", op["retries"]),
+                     ("Reviewed findings", op["reviewed_findings"]), ("First edit (s)", op["first_edit_s"]),
+                     ("First green (s)", op["first_green_s"]), ("Review overhead", op["review_overhead"]),
+                     ("Rework ratio", op["rework_ratio"]), ("Parent share", op["parent_share"]),
+                     ("Agent utilization", op["utilization"]),
+                     ("Timed attempts", f'{op["covered_attempts"]} / {op["attempts"]}'),
+                     ("Measured usage", f'{usage["measured"]} / {usage["expected"]}')]),
+             "<h3>Leases</h3>", _table(["Resource", "Owner", "Generation", "Expiry (Unix s)"],
+                [[_text(r[k]) for k in ("resource", "owner", "generation", "expires_at")] for r in op["leases"]]),
+             "<h3>Dispatch budget</h3>", _cards([("Attempts", op["attempts"]),
+                 ("Attempt limit", limits["max_agents"]), ("Parallel limit", limits["max_parallel"]),
+                 ("Retry limit", limits["max_retries"]), ("Elapsed (s)", task["elapsed_s"]),
+                 ("Time limit (s)", limits["max_seconds"] if limits["max_seconds"] is not None else "Uncapped")]),
+             _table(["Tokens", "Limit", "Consumed", "Reserved", "Missing", "Remaining"],
+                [[_text(name), _text(r["limit"] if r["limit"] is not None else "Uncapped")]
+                 + [_text(r[k]) for k in ("consumed", "reserved", "unknown", "remaining")]
+                 for name, r in task["budget_balance"].items()]),
+             "<h3>Duration by step</h3>", _table(["Step", "Seconds"],
+                [[_text(k), _text(v)] for k, v in op["stage_seconds"].items()]),
+             "<h3>Roles</h3>", _table(["Role", "Attempts", "Active", "Retries", "Reviewed findings",
+                                       "Timed", "Utilization", "Rework ratio", "Task share"],
+                [[_text(k)] + [_text(r[field]) for field in ("attempts", "active_agents", "retries",
+                   "reviewed_findings", "covered_attempts", "utilization", "rework_ratio", "task_share")]
+                 for k, r in op["roles"].items()])]
+    return "".join(parts)
+
+
 def _details(registry, task, links):
     key = task["task_id"]
     info = task["summary"]
@@ -89,16 +125,18 @@ def _details(registry, task, links):
             _cards([("Active (s)", info["active_s"]), ("Waiting (s)", info["wait_s"]),
                     ("Input tokens", measured["input_tokens"]), ("Output tokens", measured["output_tokens"]),
                     ("Cost", measured["cost"])])]
+    page.append(_operations(task))
     sessions = analytics._rows(registry.db, """SELECT owner,status,environment_id,thread_id FROM sessions
                                 WHERE task_id=? ORDER BY rowid""", key)
     page.extend(["<h3>Sessions</h3>", _table(["Owner", "Status", "T3 thread"],
                  [[_text(s["owner"]), _text(s["status"]), _thread(s["thread_id"], s["environment_id"], links)]
                   for s in sessions])])
     page.extend(["<h3>Agents</h3>", _table(["Role", "Attempt", "Status", "Requested", "Observed", "Executed",
-                                          "T3 thread", "Input", "Output", "Cost"],
+                                          "T3 thread", "Input", "Output", "Cost", "Usage coverage", "Model coverage"],
                 [[_text(a[k]) for k in ("role", "attempt", "status", "requested_model", "observed_model",
                                         "executed_model")] + [_thread(a["thread_id"], a["environment_id"], links)]
-                 + [_text(a[k]) for k in ("input_tokens", "output_tokens", "cost")] for a in task["agents"]])])
+                 + [_text(a[k]) for k in ("input_tokens", "output_tokens", "cost")]
+                 + [_text(a["usage_coverage"]["status"]), _text(a["usage_model_coverage"])] for a in task["agents"]])])
     page.append("<h3>Blockers</h3>")
     findings = analytics._rows(registry.db, """SELECT severity,status,summary FROM findings
                               WHERE task_id=? AND status IN ('open','confirmed')""", key)
@@ -141,7 +179,8 @@ def render(registry, *, database=None, thread_links=None):
 <title>Pipeline · Task overview</title>""", f"<style>{_STYLE}</style></head><body>",
             f'<header><div><small>PRIVATE / {_text(registry.profile)}</small><h1>Pipeline overview</h1></div>'
             f'<small>Offline snapshot · {stamp}</small></header>',
-            _cards([("Tasks", totals["tasks"]), ("Completed", totals["completed"]), ("Agent attempts", totals["attempts"]),
+            _cards([("Running", totals["running"]), ("Stalled", totals["stalled"]),
+                    ("Active agents", totals["active_agents"]), ("Tasks", totals["tasks"]), ("Completed", totals["completed"]), ("Agent attempts", totals["attempts"]),
                     ("Rework", totals["rework"]), ("Usage coverage", f'{usage["measured"]} / {usage["expected"]}'),
                     ("Total cost", usage["cost"])]),
             "<p><small>Coverage counts parent runs and child requests with measured input and output. "

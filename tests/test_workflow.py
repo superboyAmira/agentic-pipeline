@@ -5,7 +5,7 @@ import json
 import sqlite3
 from unittest.mock import patch
 
-from pipeline import dispatch, lifecycle as life, task_commands, verification, workflow, workflow_commands
+from pipeline import dispatch, guidance, lifecycle as life, task_commands, usage, verification, workflow, workflow_commands
 from tests.test_dispatch import PipelineFixture
 from tests.test_t3 import capabilities, task
 
@@ -221,6 +221,16 @@ class WorkflowTests(PipelineFixture):
             self.assertEqual((measured["total_tokens"], measured["cached_tokens"]), (4, 2))
             self.assertEqual(path.read_bytes(), before)
             self.assertIsNone(self.db.execute("SELECT 1 FROM usage").fetchone())
+            run = self.db.execute("SELECT r.*,s.thread_id FROM runs r JOIN sessions s ON s.run_id=r.id").fetchone()
+            self.assertEqual(len(usage._parent_rows(self.db, run, path)), 3)
+            self.db.execute("""INSERT INTO agents(id,task_id,request_id,thread_id)
+                               VALUES('child',?,'request','parent')""", (self.task,))
+            self.assertIsNone(usage._parent_rows(self.db, run, path))
+            ambiguous = self.call(*args)["parent_usage"]
+            self.assertEqual(ambiguous["coverage"], "unknown")
+            self.assertIsNone(ambiguous["total_tokens"])
+            self.db.execute("UPDATE agents SET thread_id='child'")
+            self.assertEqual(self.call(*args)["parent_usage"], measured)
             self.db.execute("UPDATE sessions SET thread_id=NULL")
             self.assertIsNone(self.call(*args)["parent_usage"]["total_tokens"])
             self.db.execute("UPDATE sessions SET thread_id='parent'")
@@ -243,6 +253,9 @@ class WorkflowTests(PipelineFixture):
         with self.assertRaises(ValueError):
             self.end("2")
         self.invoke(life.set_plan, plan=task(1, "source"), items=["fix"])
+        with self.assertRaisesRegex(ValueError, "fresh full"):
+            self.end("2")
+        self.verify()
         self.end("2")
         self.begin("3")
         with self.assertRaises(ValueError):
@@ -342,6 +355,7 @@ class WorkflowTests(PipelineFixture):
             self.end("3")
         self.assertIsNone(self.db.execute("SELECT 1 FROM work_items").fetchone())
         self.invoke(life.set_plan, plan=prefix + task(4, "source", "3"), revise=True)
+        self.verify()
         for lens in dispatch.PLAN_LENSES:
             self.report(self.reserve("plan-review"))
         self.decision("plan")
@@ -365,6 +379,34 @@ class WorkflowTests(PipelineFixture):
             self.end("3")
         self.invoke(life.set_plan, plan=task(1, "source"), revise=True)
         self.assertEqual(self.db.execute("SELECT title FROM work_items").fetchone()[0], "custom")
+
+    def test_guidance_and_reservations_count_retries_per_plan_version_and_lens(self):
+        self.start_plan_review(budgets={"max_retries_per_task": 1})
+
+        def check(lens, attempt, status):
+            hint = guidance.next_action(self.registry, self.task)
+            self.assertEqual(hint["next_action"], "dispatch")
+            job = self.reserve("plan-review")
+            for field, expected in (("lens", lens), ("attempt", attempt), ("plan_id", job["plan_id"])):
+                self.assertEqual(hint["brief"][field], expected)
+                self.assertEqual(job[field], expected)
+            self.report(job, status)
+            if status != "completed":
+                self.discard(job)
+            return job["plan_id"]
+
+        first = check("completeness", 1, "failed")
+        check("completeness", 2, "completed")
+        check("scope", 1, "failed")
+        check("scope", 2, "failed")
+        exhausted = guidance.next_action(self.registry, self.task)
+        self.assertEqual(exhausted["next_action"], "checkpoint_budget_exhausted")
+        self.assertIsNone(exhausted["brief"])
+        with self.assertRaisesRegex(ValueError, "retry budget"):
+            self.reserve("plan-review")
+        self.invoke(life.set_plan, plan=task(1, "replacement"), revise=True)
+        self.verify()
+        self.assertNotEqual(check("completeness", 1, "completed"), first)
 
     def test_plan_lenses_parallel_claims_and_independent_retries(self):
         self.start_plan_review(budgets={"max_retries_per_task": 1})
@@ -401,6 +443,17 @@ class WorkflowTests(PipelineFixture):
         self.assertEqual(report["child_usage"]["measured"], 1)
         self.assertEqual(report["child_usage"]["expected"], 4)
         self.assertIsNone(report["child_usage"]["total_tokens"])
+
+    def test_adaptive_plan_lenses_are_both_fresh_after_takeover(self):
+        self.start_plan_review(review_policy="standard")
+        for _ in dispatch.PLAN_LENSES:
+            self.report(self.reserve("plan-review"))
+        self.decision("plan")
+        self.resume()
+        self.verify()
+        with self.assertRaisesRegex(ValueError, "completeness.*scope"):
+            self.end("3")
+        self.assertEqual(self.reserve("plan-review")["lens"], "completeness")
 
     def test_plan_lenses_must_cover_the_same_current_inputs(self):
         self.start_plan_review()

@@ -13,7 +13,7 @@ import re
 import sqlite3
 import stat
 import time
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from uuid import uuid4
 
@@ -187,6 +187,32 @@ def validate_profile(profile):
         raise ValueError("invalid profile")
 
 
+def profiles(home, selected):
+    """Inventory private profile names only. Never open a peer database."""
+    validate_profile(selected)
+    home = home.expanduser().absolute()
+    if ".." in home.parts or any(p.is_symlink() and p not in (Path("/tmp"), Path("/var"))
+                                  for p in (home, *home.parents)):
+        raise ValueError("unsafe profile root")
+
+    def private(path, kind):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return False
+        return (kind(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077
+                and (kind is stat.S_ISDIR or info.st_nlink == 1))
+
+    names = []
+    if private(home, stat.S_ISDIR):
+        for profile in home.iterdir():
+            if (_PROFILE.fullmatch(profile.name) and private(profile, stat.S_ISDIR)
+                    and private(profile / "registry", stat.S_ISDIR)
+                    and private(profile / "registry/registry.sqlite3", stat.S_ISREG)):
+                names.append(profile.name)
+    return dict(selected=selected, profiles=sorted(names))
+
+
 def product_root(home):
     path = Path(home) if home is not None else default_home()
     path = path.expanduser().absolute()
@@ -227,6 +253,16 @@ class Registry:
             self.db.execute("PRAGMA recursive_triggers=ON")
             self.db.execute("PRAGMA journal_mode=WAL")
             self._migrate()
+            # Connection-local guards also cover existing v1 registries. The original
+            # finding event remains the durable record across upgrades and restores.
+            self.db.execute("""CREATE TEMP TRIGGER immutable_finding BEFORE UPDATE ON main.findings
+                WHEN OLD.id IS NOT NEW.id OR OLD.task_id IS NOT NEW.task_id OR OLD.severity IS NOT NEW.severity
+                OR json_extract(OLD.details,'$.duplicate_of') IS NOT json_extract(NEW.details,'$.duplicate_of')
+                OR coalesce(json_extract(OLD.details,'$.suggestion'),0)
+                   IS NOT coalesce(json_extract(NEW.details,'$.suggestion'),0)
+                BEGIN SELECT RAISE(ABORT, 'immutable finding'); END""")
+            self.db.execute("""CREATE TEMP TRIGGER keep_finding BEFORE DELETE ON main.findings
+                BEGIN SELECT RAISE(ABORT, 'immutable finding'); END""")
         except BaseException:
             self.close()
             raise
@@ -294,11 +330,15 @@ class Registry:
                    OR json_extract(w.details,'$.git_dir_id')=:git_dir_id LIMIT 1
             """, current).fetchone() is not None
 
-        if conflict(self.db):
-            return True
+        return conflict(self.db) or self.peer_conflict(conflict)
+
+    def peer_conflict(self, conflict):
+        """Check only an existence predicate. Never merge peer data into this profile."""
+        from .guidance import _snapshot
+
         try:
             for profile, path in self._other_registries():
-                with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+                with _snapshot(path, private=True) as db:
                     if (db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION
                             or db.execute("SELECT profile FROM metadata").fetchall() != [(profile,)]):
                         raise ValueError("invalid registry for reservation check")
@@ -451,3 +491,20 @@ class Registry:
             except ValueError:
                 errors.append(f"invalid artifact {row['id']}")
         return {"ok": not errors, "errors": errors, "schema": SCHEMA_VERSION}
+
+    def projection_enabled(self):
+        row = self.db.execute("""SELECT value FROM config WHERE scope='profile'
+                               AND scope_id=? AND key='t3.projection'""", (self.profile,)).fetchone()
+        return row is not None and row[0] == "true"
+
+    def projection_consent(self, enabled):
+        """Consent is local to this registry. Never store a caller-selected path."""
+        if type(enabled) is not bool:
+            raise ValueError("expected explicit projection consent")
+        with self.transaction() as db:
+            db.execute("""INSERT INTO config(scope,scope_id,key,value)
+                          VALUES('profile',?,'t3.projection',?)
+                          ON CONFLICT(scope,scope_id,key) DO UPDATE SET
+                          value=excluded.value,updated_at=unixepoch()""", (self.profile, safe_json(enabled)))
+            self.event(None, "projection_consent", {"enabled": enabled}, db=db)
+        return {"profile": self.profile, "enabled": enabled}

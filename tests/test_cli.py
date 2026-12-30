@@ -17,6 +17,22 @@ class CliTests(PipelineFixture):
         self.assertEqual((out if code == 2 else err).getvalue(), "")
         return json.loads((err if code == 2 else out).getvalue())
 
+    def test_typed_routes_and_isolated_suite_cli(self):
+        from unittest.mock import patch
+        with patch("sys.stdin", StringIO(json.dumps(capabilities()))):
+            self.assertTrue(self.command("providers", "--capabilities", "-")["parent"]["available"])
+        self.command("providers", "--capabilities", '{"providers":[],"providers":[]}', code=2)
+        self.command("evals", "record", "smoke", self.root, "--acceptance", "true")
+        result = self.command("evals", "suite", "--case", "smoke", "--label", "v1", "--repetitions", 1)
+        self.assertTrue(result["success"])
+        self.assertEqual(self.command("evals", "unresolved"), [])
+        self.command("evals", "recover", result["id"], "--stopped", "{}", code=2)
+        routes = json.dumps(dict(approved=True, source="grant-1", roles={"research": {"primary": "astra"}}))
+        new = ("new", self.root, "--owner", "one", "--goal", "pin")
+        self.command(*new, "--routes", routes, "--benchmark", code=2)
+        self.command(*new, "--routes", routes)
+        self.assertEqual(self.command("requirements", self.task)["routing_v1"]["approval"]["source"], "grant-1")
+
     def setup_task(self, mode="quick"):
         return self.command("new", self.root, "--goal", "Test discovery", "--owner", "one", "--mode", mode)
 
@@ -27,6 +43,14 @@ class CliTests(PipelineFixture):
             with self.assertRaisesRegex(ValueError, "invalid profile"):
                 cli.execute(parser.parse_args(["--profile", "x" * 65, command]))
         self.assertFalse((self.home / "Library").exists())
+
+    def test_next_missing_registry_does_not_initialize_or_accept_ownership(self):
+        home = self.home / "absent"
+        for options in ([], ["--owner", "one"], ["--view", "invalid"]):
+            self.command("next", self.task, *options, home=home, code=2)
+            self.assertFalse(home.exists())
+        self.command("next", self.task, profile="WORK", code=2)
+        self.assertFalse((self.product / "WORK").exists())
 
     def test_discovery_maintenance_and_profiles(self):
         empty = self.home / "empty"
@@ -189,6 +213,7 @@ class CliTests(PipelineFixture):
         self.finish("1")
         self.step("2")
         self.command("plan", *self.flags, "--plan", task(1, "source"))
+        self.command("verify", *self.flags)
         self.finish("2")
         self.step("3")
         for lens in dispatch.PLAN_LENSES:
@@ -220,3 +245,53 @@ class CliTests(PipelineFixture):
         self.command("draft", *self.flags, "--name", "draft.md", "--content", "Local summary")
         self.assertIsNone(self.finish("10")["next_step"])
         self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_structured_receipt_and_metering_commands(self):
+        from unittest.mock import patch
+        self.setup_task()
+        self.step("4")
+        item = self.command("batch", self.task)[0]["item_id"]
+        job = self.command("dispatch", *self.flags, "--role", "implementer", "--item-id", item,
+                           "--file", "source", "--capabilities", json.dumps(capabilities()),
+                           "--host-workspace", self.root, "--estimate", '{"inputTokens":9,"outputTokens":3}')
+        self.assertEqual(job["reservation"]["total"], 12)
+        args = ("receipt", *self.flags, "--request-id", job["request_id"], "--status")
+        with patch("sys.stdin", StringIO('{"taskId":"private","taskId":"other"}')):
+            self.assertNotIn("private", self.command(*args, "running", code=2)["error"])
+        host = dict(taskId="node:%252F", childRunId="run:%2525", childThreadId="thread:%252B")
+        with patch("sys.stdin", StringIO(json.dumps(host))):
+            self.command(*args, "running")
+        final = dict(host=settled(**host), observed=job["launch"]["target"], summary="checked")
+        with patch("sys.stdin", StringIO(json.dumps(final))):
+            self.assertEqual(self.command(*args, "completed")["status"], "completed")
+        self.assertEqual(self.command("agents", self.task)[0]["thread_id"], host["childThreadId"])
+        self.assertFalse(self.command("metering", "status")["enabled"])
+        with patch("pwd.getpwuid") as account:
+            account.return_value.pw_dir = str(self.home)
+            self.assertTrue(self.command("metering", "enable")["enabled"])
+            self.assertFalse(self.command("metering", "status", profile="WORK")["enabled"])
+            self.assertIn("unavailable", self.command("refresh-usage", *self.flags, code=2)["error"])
+            self.assertFalse(self.command("metering", "disable")["enabled"])
+
+    def test_resume_accepts_stdin_job_evidence_after_launch_crash(self):
+        from unittest.mock import patch
+        self.setup_task()
+        self.step("4")
+        job = self.reserve()
+        self.command("pause", *self.flags, "--reason", "handoff")
+        evidence = [settled(taskId="node:%252F", request_id=job["request_id"], source="host")]
+        with patch("sys.stdin", StringIO(json.dumps(evidence))):
+            result = self.command("resume", self.task, "--owner", "two", "--generation", 1, "--jobs", "-")
+        self.assertEqual(result["next_action"], "adopt_or_discard")
+        self.assertEqual(self.command("agents", self.task)[0]["t3_task_id"], "node:%252F")
+
+    def test_duplicate_quota_and_receipt_fields_fail_before_reservation_or_binding(self):
+        self.command("new", self.root, "--goal", "test", "--owner", "one", "--budgets",
+                     '{"max_tokens":1,"max_tokens":2}', code=2)
+        self.assertFalse(self.command("tasks"))
+        self.setup_task()
+        self.step("4")
+        job = self.reserve()
+        self.command("record", *self.flags, "--request-id", job["request_id"], "--status", "running",
+                     "--host", '{"taskId":"a","taskId":"b"}', code=2)
+        self.assertIsNone(self.command("agents", self.task)[0]["t3_task_id"])

@@ -7,7 +7,7 @@ import shlex
 from copy import deepcopy
 from pathlib import Path
 
-from . import policy
+from . import acceptance, policy
 
 
 _MAKE_RULE = re.compile(r"^([A-Za-z0-9_./-][A-Za-z0-9_./ -]*?)\s*::?(?![:=])")
@@ -322,6 +322,11 @@ def _layer(source, label: str) -> dict:
             fields = {"name", "cmd", "timeout", "requires", "optional", "blocking"}
             if field == "local_checks":
                 fields.add("paths")
+            if field == "steps" and "inventory" in step:
+                fields.add("inventory")
+                if step.get("optional"):
+                    raise ValueError("inventory requires a mandatory check")
+                acceptance.validate_inventory(step["inventory"])
             if step.keys() - fields:
                 raise ValueError(f"unsupported settings for {name}")
             if name in seen:
@@ -351,7 +356,14 @@ def _relative(root, cwd, value):
             or re.search(r"[$`*?\[{}~\\\x00]", value)):
         raise ValueError("ambiguous verification path")
     try:
-        path = (cwd / value).resolve()
+        # The baseline is a set of resolved file digests. A symlink at any
+        # component could exchange two operands without changing that set.
+        path = cwd
+        for part in Path(value).parts:
+            path /= part
+            if path.is_symlink():
+                raise ValueError("ambiguous symlink in verification path")
+        path = path.resolve()
     except (OSError, RuntimeError) as exc:
         raise ValueError("cannot resolve verification path") from exc
     if not path.is_relative_to(root) or ".git" in path.relative_to(root).parts:
@@ -568,6 +580,25 @@ def _interpreter_script(tool, args):
     return preloads
 
 
+def _check_executable(root, word, *, wrapper):
+    """Only external commands can be classified by their tool or wrapper name."""
+    if word not in ("[", "[[") and re.search(r"[$`*?\[{}~\\\x00]", word):
+        raise ValueError("dynamic verification executable")
+    path = Path(word)
+    if not path.is_absolute():
+        tool = path.name
+        if "/" in word and (wrapper or tool in policy._RUNNERS or tool in policy._SHELLS
+                or tool in ("find", "npm", "pnpm", "yarn", "bun", "make", "gmake", "source", "node")
+                or policy._PYTHON.fullmatch(tool)):
+            raise ValueError("ambiguous relative verification executable")
+        return
+    try:
+        if any(part.resolve().is_relative_to(root) for part in (path, *path.parents)):
+            raise ValueError("absolute project executable in verification command")
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("cannot resolve verification executable") from exc
+
+
 def _script_inputs(root, commands):
     """Traverse selected scripts, preserving the invocation directory at each edge."""
     pending = [(root, command) for command in commands]
@@ -590,11 +621,14 @@ def _script_inputs(root, commands):
             continue
         pending.extend((cwd, inner) for inner in policy._extract_substitutions(text))
         for words, _ in policy._command_parts(text):
-            directories = []
-            args, error = policy._unwrap_wrappers(words, directories=directories)
+            directories, executables = [], []
+            args, error = policy._unwrap_wrappers(words, directories=directories, executables=executables)
             if error or any(re.match(r"(?i)(npm_config_(prefix|workspace|workspaces)|MAKEFLAGS|MAKEFILES)=",
                                      word) for word in words[:len(words) - len(args)]):
                 raise ValueError("ambiguous verification command")
+            # Check wrappers too, before dispatching on trusted tool basenames.
+            for index, word in enumerate(executables):
+                _check_executable(root, word, wrapper=not args or index < len(executables) - 1)
             if not args:
                 continue
             directory = cwd
@@ -684,16 +718,40 @@ def _script_inputs(root, commands):
                 pending.extend((directory, body) for body in _make_commands("\n".join(makefiles), targets))
 
 
+INVENTORY_PIN = hashlib.sha256(b"project.inventory.v1").hexdigest()
+
+
+def inventory_pins(steps):
+    """Pin individual cases so adding coverage does not relax a previous requirement."""
+    inputs = set()
+    for step in steps:
+        if "inventory" not in step:
+            continue
+        spec = step["inventory"]
+        inputs.add(INVENTORY_PIN)
+        base = ("inventory", step["name"], step["cmd"])
+        cases = [(kind, name) for kind in ("tests", "subtests") for name in spec.get(kind, [])]
+        if not spec.get("allow_skips", False):
+            cases.append(("no_skips", True))
+        for case in cases:
+            inputs.add(hashlib.sha256(json.dumps(base + case).encode()).hexdigest())
+    return sorted(inputs)
+
+
+def _step_pin(step):
+    return hashlib.sha256(json.dumps(("step", step["name"], step["cmd"])).encode()).hexdigest()
+
+
 def _requirements(root, repo, hashes):
     """Persist only digests, comparing individual requirements to allow additions."""
     steps = [step for step in repo.get("steps", []) if not step.get("optional")]
-    inputs = [("step", step["name"], step["cmd"]) for step in steps]
-    inputs.extend(("blocking", step["name"]) for step in steps if step.get("blocking"))
+    inputs = [("blocking", step["name"]) for step in steps if step.get("blocking")]
     inputs.extend(("required", name) for name in repo.get("required_steps", []))
     inputs.extend(("instruction", text) for text in repo.get("instructions", []))
     inputs.extend(("ci", name, digest) for name, digest in hashes.items())
     inputs.extend(_script_inputs(root, (step["cmd"] for step in steps)))
-    return sorted({hashlib.sha256(json.dumps(item).encode()).hexdigest() for item in inputs})
+    pins = {hashlib.sha256(json.dumps(item).encode()).hexdigest() for item in inputs}
+    return sorted(pins.union(map(_step_pin, steps), inventory_pins(steps)))
 
 
 def verification_requirements(root: Path) -> list:
@@ -702,7 +760,7 @@ def verification_requirements(root: Path) -> list:
 
 
 def resolve_config(root: Path, *, local=None, company=None, global_config=None,
-                   restrictions=None, baseline=None) -> dict:
+                   restrictions=None, baseline=None, acceptance_names=(), pinned_steps=()) -> dict:
     """Merge verification rules without changing the checkout.
 
     Layers are dictionaries or paths to JSON files. Named steps take precedence
@@ -749,6 +807,9 @@ def resolve_config(root: Path, *, local=None, company=None, global_config=None,
                 name = step["name"]
                 if name in mandatory and mandatory[name] != step:
                     raise ValueError(f"cannot override repository {field}: {name}")
+                if (name in selected and selected[name] != step
+                        and ("inventory" in step or "inventory" in selected[name])):
+                    raise ValueError("cannot override mandatory inventory")
                 selected.setdefault(name, step)
         cfg[field] = list(selected.values())
     checks = {step["name"] for step in cfg["steps"] if not step.get("optional")}
@@ -758,6 +819,12 @@ def resolve_config(root: Path, *, local=None, company=None, global_config=None,
     if missing := required - checks:
         raise ValueError(f"missing required checks: {sorted(missing)}")
     cfg["required_steps"] = sorted(required)
+    if acceptance_names:
+        protected = task.get("steps", []) + list(pinned_steps)
+        frozen = set(baseline or ())
+        cfg["acceptance_steps"] = [s["name"] for s in cfg["steps"]
+                                   if s["name"] in acceptance_names and not s.get("optional")
+                                   and (s in protected or _step_pin(s) in frozen)]
     requirements = _requirements(root, repo, hashes)
     if baseline is not None and not set(baseline).issubset(requirements):
         raise ValueError("mandatory repository verification inputs changed")

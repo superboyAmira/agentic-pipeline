@@ -36,6 +36,33 @@ Rebuild each step's index using the pinned range. Before dispatch and finish,
 confirm the endpoints, committed patch and local changes match the request.
 Stop on an empty, ambiguous or incomplete comparison.
 
+## Freeze quality requirements
+
+Before creating the task identify real mandatory CI step names, test names
+and required item positions. Include approved inventory and obligations in
+the same `new` call. This example assumes a protected verbose unittest step.
+Use real T3 parent thread and environment IDs. Omit and report missing
+identifiers, never invent them. If a hard token limit must cover the whole
+task, obtain the parent thread and authorized measurements before dispatch.
+An unbound parent is absent from child-only totals.
+
+```bash
+ap new "$PWD" --goal "$goal" --owner "$owner" --review-policy strict \
+  --thread-id "$thread_id" --environment-id "$environment_id" \
+  --acceptance '{"inventory":[{"step":"test","tests":["test_suite.T.test_required"]}],"obligations":[{"id":"first","item":1,"step":"test","critical":true}]}'
+```
+
+Inspect `acceptance.criteria` after verification. Require current protected
+checks and uniquely passing named tests. Only Go JSON supports mandatory
+named subtests. Verbose unittest can prove individual test methods but
+cannot establish a complete inventory of passing subtests. Require complete
+inventory for all requested names. Inspect skips, truncation,
+cache hits, empty runs and errors even on exit zero. A skip allowance never
+turns a skipped required case into a pass. Unverified or rejected critical
+criteria block item acceptance or final delivery. Report noncritical gaps.
+Use `ap evals mutate --suite regression` only as a bundled sensitivity check.
+It cannot prove coverage of the checkout or replace the parent gate.
+
 ## Common gates
 
 1. Read `ap stage-report "$id"`. Use `mutate start 4` for a new step (replace
@@ -142,7 +169,7 @@ Apply these rules to every Files path and writer `--file` argument.
   redaction and these case-insensitive matches, including in directories
   and ordinary source files such as `tokenizer.py` or `tests/test_secrets.py`.
   - Substrings `secret`, `credential`, `password`, `token`, `transcript` and
-    `chat` followed by `history` or `log` with an optional hyphen or underscore.
+    `chat` followed by `history` or `log` with an optional hyphen, underscore or space.
   - Exact names `.ssh`, `.aws`, `.gnupg`, `.npmrc`, `.netrc`, `.pypirc`, `.git`,
     plus `.env`, `messages` or `conversation` alone or followed by a dot and suffix.
   - Prefixes `id_rsa`, `id_ed25519`, `id_ecdsa` and extensions `.pem`, `.key`,
@@ -201,10 +228,23 @@ Apply these rules to every Files path and writer `--file` argument.
   Suggested lenses help focus attention. Every required role needs current
   evidence even when the delta looks narrow.
 
+Strict is the default. Strict and critical require fresh reviewers. Only an
+explicit creation policy of `standard` (documentation or simplification)
+or `extended` (documentation) permits one-step carry at step 5. Inspect
+the previous authenticated reviewer and both complete ordinary indexes
+in the same run. The prior scope and dependencies must be unchanged except
+for a proven, unstaged leading Python comment change outside that scope.
+Reverify, rebuild with `mutate review-index --impact comment`, then, if
+eligible, use `mutate carry --role documentation --reason "$basis"`.
+Do not chain carry, transfer it across a takeover or apply it to critical,
+uncertain or disputed impact. On refusal obtain a fresh review. Always keep
+mandatory reviewers independent and inspect remaining roles with
+`ap next "$id" --view diagnostic`.
+
 During reviews keep the plan, index, workspace, configuration and review
 artifacts fixed. **Adding a review with `mutate reviews` changes the input
 snapshot**, even after all children return, invalidating evidence needed at
-finish. Capture each sanitized report in its terminal `record --summary`
+finish. Capture each sanitized report in its typed terminal receipt summary
 and, for longer text, `mutate artifact --name "$unique" --content "$report"`
 (plain text). Link findings to the agent. Archive a typed copy with
 `mutate reviews --name "$unique" --content "$report"` only after finishing
@@ -224,6 +264,14 @@ after the finding, its latest confirmation and all repairs, including repair
 counter bumps, plan revisions and fixer results. Only then record `fixed`
 with green evidence. Rerun every mandatory role for the active step on fresh
 inputs. Open or confirmed findings block advancement.
+
+Mark only genuine low-risk suggestions with
+`mutate finding --suggestion --severity minor --summary "$issue"`.
+Inspect the original evidence. A parent can record
+`mutate verdict --finding-id "$finding" --verdict advisory --reason "$basis"`
+on unchanged inputs. Reassess after drift. Group duplicates with
+`--duplicate-of "$original"` for inspection and adjudicate each finding
+individually. Do not dispatch cosmetic-only fixes.
 
 Use `mutate bump --counter verify_repairs --reason "$cause"` before a repair
 cycle. Also count `task_retries` before retries and `review_rounds` before

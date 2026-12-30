@@ -1,12 +1,10 @@
 """Fenced T3 intents. Only the caller invokes the host, after reserve returns."""
-import hashlib
 import json
-import os
 from pathlib import Path
 import time
 from uuid import uuid4
 
-from . import batch, lifecycle as life, recovery, settings, t3, usage, workspace
+from . import batch, budgets, lifecycle as life, receipts, recovery, reviews, routing, settings, t3, usage, workspace
 from .artifacts import plan_id, read_artifact
 from .checks import LENSES
 from .config import MissingMandatoryChecks
@@ -32,33 +30,34 @@ def plan_text(registry, row):
     return read_artifact(registry, plan_id(registry, row))
 
 
-def ready(registry, task_id):
+def _writer_role(group, status):
+    return "fixer" if group or status == "completed" else "implementer"
+
+
+def ready(registry, task_id, tree=None):
     """Treat accepted items as complete without editing the stored plan."""
     row = life.state(registry.db, task_id)
-    items = {i["position"]: i for i in registry.db.execute(
-        "SELECT * FROM work_items WHERE task_id=? ORDER BY position", (task_id,))}
+    rows = registry.db.execute("SELECT * FROM work_items WHERE task_id=? ORDER BY position",
+                               (task_id,)).fetchall()
+    accepted = batch.accepted_positions(rows)
+    items = {i["position"]: i for i in rows}
     root = Path(row["path"])
-    _check_settled_batch(registry.db, task_id, root)
+    group = _check_settled_batch(registry.db, task_id, root, tree)
     if row["mode"] == "quick":
         selected = [{"number": 1, "files": [], "group": None}]
     else:
-        accepted = {n for n, item in items.items() if item["accepted_at"] is not None}
-        selected = batch.select(root, plan_text(registry, row), accepted=accepted)
-    return [dict(spec, item_id=items[spec["number"]]["id"], status=items[spec["number"]]["status"])
-            for spec in selected if spec["number"] in items and not items[spec["number"]]["accepted_at"]]
+        # Reconstruct the original prefix. An accepted peer in its middle would
+        # otherwise stop selection before the last member of the settled group.
+        members = {w["work_item_id"] for w in group}
+        positions = {i["position"] for i in rows if i["id"] in members}
+        selected = batch.select(root, plan_text(registry, row), accepted=accepted - positions)
+        if members:
+            selected = [spec for spec in selected if spec["number"] in positions]
+    return [dict(spec, item_id=item["id"], status=item["status"], role=_writer_role(group, item["status"]))
+            for spec in selected if spec["number"] not in accepted and (item := items.get(spec["number"]))]
 
 
-def _limits(db, row):
-    limits = life.budget_limits(row["details"]["budgets"])
-    totals = db.execute("""SELECT count(a.id) AS agents, min(t.created_at) AS started,
-        (SELECT coalesce(sum(coalesce(input_tokens,0)+coalesce(output_tokens,0)),0)
-         FROM usage WHERE task_id=t.id) AS known FROM tasks t LEFT JOIN agents a ON a.task_id=t.id
-        WHERE t.id=?""", (row["task_id"],)).fetchone()
-    if (totals["agents"] >= limits["max_agents"]
-            or (limits["max_seconds"] is not None and time.time()-totals["started"] >= limits["max_seconds"])
-            or (limits["max_tokens"] is not None and totals["known"] >= limits["max_tokens"])):
-        raise ValueError("task dispatch budget exhausted")
-    return limits
+_limits = budgets.limits
 
 
 def outstanding(db, task_id):
@@ -86,36 +85,32 @@ def _paths(root, paths):
 
 
 def _tree(root):
-    # Hash the index too, so staging an otherwise unchanged file cannot hide an edit.
-    records = workspace._git(root, "ls-files", "--stage", "-v", "-z").split(b"\0")[:-1]
-    names = {}
-    for record in records:
-        meta, name = record.split(b"\t", 1)
-        if name in names:
-            raise ValueError("ambiguous index")
-        names[name] = meta
-    for name in workspace._git(root, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0")[:-1]:
-        names.setdefault(name, b"")
-    # Do not use filenames as JSON keys (redaction can alter them).
-    return [[os.fsdecode(path), hashlib.sha256(meta + b"\0" + workspace._content(root, path)).hexdigest()]
-            for path, meta in sorted(names.items())]
+    tree = []
+    workspace._fingerprint(root, "", None, tree)
+    return tree
 
 
 def inputs(registry, row):
-    current = life.inspect_bound(row)
+    return review_inputs(registry, row, life.bound_proof(row))
+
+
+def review_inputs(registry, row, current):
     material = []
     for item in registry.db.execute("""SELECT id,sha256 FROM artifacts WHERE task_id=?
                                        AND kind IN ('plan','index','review') ORDER BY id""", (row["task_id"],)):
         read_artifact(registry, item["id"])
         material.append([item["id"], item["sha256"]])
     try:
-        digest = settings.effective_config(registry, row["task_id"])["digest"]
+        digest = settings.checked_config(registry, row)["digest"]
     except MissingMandatoryChecks:
         # Bootstrap may be needed precisely because there are no checks yet.
         if active(registry.db, row["task_id"])["name"] != "-1":
             raise
         digest = None
-    return dict(head=current["head"], fingerprint=current["fingerprint"], material=material, config=digest)
+    result = dict(head=current["head"], fingerprint=current["fingerprint"], material=material, config=digest)
+    if reviews.selected(registry, row):
+        result.update(run_id=row["run_id"], generation=row["generation"])
+    return result
 
 
 def _scope(registry, row, step, role, item_id, files):
@@ -123,9 +118,13 @@ def _scope(registry, row, step, role, item_id, files):
     paths = _paths(root, files)
     if role == "implementer" or (role == "fixer" and step == "4"):
         selected = next((i for i in ready(registry, row["task_id"]) if i["item_id"] == item_id), None)
+        if not selected and _check_settled_batch(registry.db, row["task_id"], root):
+            raise ValueError("accept completed parallel batch before unrelated dispatch")
         if not selected or selected["status"] not in ("pending", "retry", "completed"):
             raise ValueError("item outside current batch or already dispatched")
-        if selected["status"] == "completed" and role != "fixer":
+        if role != "fixer" and selected["role"] == "fixer":
+            if selected["status"] != "completed":
+                raise ValueError("accept completed parallel batch before unrelated dispatch")
             raise ValueError("completed item requires acceptance or a scoped fix")
         if row["mode"] != "quick":
             allowed = _paths(root, selected["files"])
@@ -159,8 +158,25 @@ def _plan_attempt(prior, lens, before, plan):
     return lens, attempts[lens]
 
 
+def attempt_history(db, step_id, role, item_id, before, *, lens=None, plan=None):
+    """Read the same retry scope for advisory guidance and the guarded reservation."""
+    prior = db.execute("""SELECT * FROM agents WHERE step_id=? AND role=? AND work_item_id IS ?
+                          ORDER BY rowid DESC""", (step_id, role, item_id)).fetchall()
+    if role == "plan-review":
+        lens, attempts = _plan_attempt(prior, lens, before, plan)
+    else:
+        if prior and role != "fixer":
+            last = prior[0]
+            if (last["status"] in ("dispatch_pending", "running")
+                    or (last["status"] == "completed" and json.loads(last["details"])["before"] == before)):
+                raise ValueError("duplicate attempt")
+        attempts = (db.execute("SELECT attempt FROM work_items WHERE id=?", (item_id,)).fetchone()[0]
+                    if item_id else len(prior))
+    return prior, lens, attempts
+
+
 def reserve(registry, task_id, owner, generation, *, role, capabilities, host_workspace=None,
-            item_id=None, files=(), lens=None):
+            item_id=None, files=(), lens=None, estimate=None, retry_reason=None, fallback_for=None):
     from . import verification
     row = life.state(registry.db, task_id)
     try:
@@ -177,12 +193,12 @@ def reserve(registry, task_id, owner, generation, *, role, capabilities, host_wo
         raise ValueError("invalid plan-review lens")
     scope = _scope(registry, row, name, role, item_id, files)
     request = "pipeline:" + uuid4().hex
-    launch = t3.launch(role, request, capabilities, auto=True)
-    if not scope:
-        launch["interactionMode"] = "plan"
-    before = inputs(registry, row) if not scope else _tree(Path(row["path"]))
-    if redact(before) != before:
-        raise ValueError("unsafe input metadata")
+    policy = life.requirements(registry, task_id).get("routing_v1") or routing.freeze(row["mode"])
+    if policy["mode"] != row["mode"]:
+        raise ValueError("task mode differs from routing approval")
+    target = routing.select(policy, role, fallback_for)
+    launch = t3.launch(role, request, capabilities, target=target)
+    before = inputs(registry, row) if not scope else []
     proof = None
     if name in ("5", "6", "7", "8", "9") and role != "fixer":
         if scope:
@@ -194,16 +210,21 @@ def reserve(registry, task_id, owner, generation, *, role, capabilities, host_wo
     info = dict(request_id=request, agent_id=agent_id, role=role, item_id=item_id, files=scope)
     fingerprint = proof["fingerprint"] if proof else before["fingerprint"] if not scope else None
     with life.guard(registry, task_id, owner, generation, kind="dispatch_pending", details=info,
-                    expected_fingerprint=fingerprint) as (db, run):
+                    expected_fingerprint=fingerprint, tree=before if scope else None) as (db, run):
+        if redact(before) != before:
+            raise ValueError("unsafe input metadata")
         verification.unchanged(db, row)
         verification.no_check(db, run)
+        if role == "fixer" and reviews.cosmetic_only(db, step):
+            raise ValueError("cosmetic suggestions do not require a fixer")
         if proof:
             verification.require_green(registry, proof)
             if name in REVIEW:
                 verification.require_index(registry, step, proof)
+        life.requirements(registry, task_id)
         limits = _limits(db, row)
         pending = outstanding(db, task_id)
-        if len(pending) >= limits["max_parallel"]:
+        if not budgets.available(limits["max_parallel"] - len(pending)):
             raise ValueError("parallel budget exhausted")
         details = dict(scope=scope, before=before, launch=launch)
         # Check the actual reservation snapshot as well as the earlier batch selection.
@@ -229,22 +250,25 @@ def reserve(registry, task_id, owner, generation, *, role, capabilities, host_wo
                 details["writer_group"] = peer["writer_group"]
         if scope and pending and len(_writers(db, step["id"], details)) != len(pending):
             raise ValueError("cannot join a settling writer batch")
-        prior = db.execute("""SELECT * FROM agents WHERE step_id=? AND role=? AND work_item_id IS ?
-                              ORDER BY rowid DESC""", (step["id"], role, item_id)).fetchall()
-        attempts = (db.execute("SELECT attempt FROM work_items WHERE id=?", (item_id,)).fetchone()[0]
-                    if item_id else len(prior))
+        plan = plan_id(registry, row) if role == "plan-review" else None
+        prior, lens, attempts = attempt_history(db, step["id"], role, item_id, before, lens=lens, plan=plan)
         if role == "plan-review":
-            plan = plan_id(registry, row)
-            lens, attempts = _plan_attempt(prior, lens, before, plan)
             info.update(lens=lens, plan_id=plan)
             details.update(lens=lens, plan_id=plan)
-        elif prior and role != "fixer":
-            last = prior[0]
-            if (last["status"] in ("dispatch_pending", "running")
-                    or (last["status"] == "completed" and json.loads(last["details"])["before"] == before)):
-                raise ValueError("duplicate attempt")
-        if attempts > limits["max_retries"]:
+        capped = any(limits.get(k) is not None for k in life.TOKEN_LIMITS)
+        source = usage.observations(registry, task_id) if capped or fallback_for else None
+        routing.authorize(db, row, prior, details, info, step["id"], fallback_for, pending, policy, source)
+        if not scope:
+            info["review_request_v1"] = reviews.request_digest(step["id"], role, details)
+        if not budgets.retry_allowed(attempts, limits["max_retries"]):
             raise ValueError("retry budget exhausted")
+        budgets.backoff(db, step["id"], role, item_id, details, retry_reason)
+        if capped:
+            usage.update(registry, task_id, source=source)
+        details["reservation_v1"] = budgets.reserve(db, task_id, estimate)
+        info["reservation"] = details["reservation_v1"]
+        if "retry_reason" in details:
+            info["retry_reason"] = details["retry_reason"]
         target = launch["target"]
         db.execute("""INSERT INTO agents(id,task_id,run_id,step_id,work_item_id,request_id,role,provider,
                     model,status,attempt,generation,created_at,details)
@@ -267,34 +291,8 @@ def _job(db, task_id, request_id):
     return job, details
 
 
-def _identities(job, host):
-    if not isinstance(host, dict) or host.get("clientRequestId", job["request_id"]) != job["request_id"]:
-        raise ValueError("invalid host request")
-    if any(key in host for key in t3.RUN_IDS):
-        # A live child can have a run ID before latestTerminalRunId is populated.
-        runs = {life._label(host[key], key) for key in t3.RUN_IDS if host.get(key) is not None}
-        if len(runs) > 1:
-            raise ValueError("T3 run identity mismatch")
-        host = dict(host, runId=next(iter(runs), None))
-    identities = {}
-    for key, column in (("taskId", "t3_task_id"), ("childThreadId", "thread_id"),
-                        ("environmentId", "environment_id"), ("runId", "t3_run_id")):
-        value = host.get(key) if key == "taskId" else host.get(key, job[column])
-        if value is None and key != "taskId" and job[column] is None:
-            continue
-        life._label(value, key)
-        if job[column] and value != job[column]:
-            raise ValueError("T3 identity mismatch")
-        identities[column] = value
-    return identities
-
-
-def _bind(db, job, identities):
-    for column, value in identities.items():
-        if column != "environment_id" and db.execute(
-                f"SELECT 1 FROM agents WHERE {column}=? AND id<>?", (value, job["id"])).fetchone():
-            raise ValueError("duplicate T3 identity")
-        db.execute(f"UPDATE agents SET {column}=? WHERE id=?", (value, job["id"]))
+_identities = receipts.identities
+_bind = receipts.bind
 
 
 def _writers(db, step_id, details):
@@ -341,9 +339,9 @@ def _check_settled_batch(db, task_id, root, tree=None):
     return [w for w in writers if w["group_id"]]
 
 
-def _check_writer(db, root, job, details, host):
+def _check_writer(db, root, job, details, host, tree):
     scope = set(_paths(root, details["scope"]))
-    before, after = dict(details["before"]), dict(_tree(root))
+    before, after = dict(details["before"]), dict(tree)
     delta = {p for p in before.keys() | after.keys() if before.get(p) != after.get(p)}
     writers = _writers(db, job["step_id"], details)
     if len(writers) > 1 or "changedFiles" in host:
@@ -375,46 +373,97 @@ def _check_result(registry, row, job, details, observed, metrics, host):
             raise ValueError("earlier observed route mismatch")
         if observed is not None or details["result"] == "completed":
             t3.validate_observed(details["launch"]["target"], observed)
-        if any(model != job["model"] for model in metrics.get("usageModels", [])):
+        if usage.route_mismatch(job["model"], metrics):
             raise ValueError("usage model mismatch")
     except ValueError:
         problems.append("route mismatch")
     try:
         if not details["scope"]:
             t3.validate_inputs(details["before"], inputs(registry, row))
-        else:
-            problems.extend(_check_writer(registry.db, Path(row["path"]), job, details, host))
     except (ValueError, OSError):
         problems.append("changed inputs")
     return problems
 
 
-def _adoptable(db, task_id, request_id):
+def _adoptable(registry, task_id, request_id, source, *, thread=None):
+    db = registry.db
+    job = db.execute("SELECT * FROM agents WHERE task_id=? AND request_id=?", (task_id, request_id)).fetchone()
+    if not job or job["status"] != "stopped":
+        return False
+    details = json.loads(job["details"])
+    if not details.get("scope"):
+        before = details.get("before", {})
+        if "run_id" in before or "generation" in before:
+            current = life.state(db, task_id)
+            if any(before.get(k) != current[k] for k in ("run_id", "generation")):
+                return False
+    candidate = dict(job, thread_id=job["thread_id"] or thread)
+    if details.get("route_mismatch") or usage.current_mismatch(
+            registry, candidate, details.get("metrics", {}), source=source):
+        return False
     for event in db.execute("SELECT details FROM events WHERE task_id=? AND kind='resume' ORDER BY id DESC",
                             (task_id,)):
-        for entry in json.loads(event[0]).get("jobs", []):
-            if entry["request_id"] == request_id:
-                try:
-                    t3.validate_status(entry, "completed")
-                except ValueError:
-                    return False
-                return True
+        matches = [e for e in json.loads(event[0]).get("jobs", []) if e.get("request_id") == request_id]
+        if matches:
+            if len(matches) != 1:
+                return False
+            try:
+                t3.validate_status(matches[0], "completed")
+                t3.validate_access(matches[0], details)
+                _identities(job, matches[0])
+            except ValueError:
+                return False
+            return True
     return False
 
 
 def record(registry, task_id, owner, generation, *, request_id, host, status, observed=None,
-           summary=None, metrics=None, database=None, adopt=False):
+           summary=None, metrics=None, database=None, adopt=False, structured=False):
     """Bind native identifiers, or explicitly adopt a reconciled completed result."""
     row = life.state(registry.db, task_id)
+    life._check_owner(row, owner, generation)
     job, details = _job(registry.db, task_id, request_id)
-    if adopt:
-        if (status != "completed" or job["status"] != "stopped"
-                or not _adoptable(registry.db, task_id, request_id)):
-            raise ValueError("missing completed host evidence")
-    elif job["run_id"] != row["run_id"] or job["status"] not in ("dispatch_pending", "running"):
-        raise ValueError("no live reservation")
+    policy = life.requirements(registry, task_id).get("routing_v1")
+    route = routing.validate_job(registry.db, job, details, policy) if policy else {}
     identities = _identities(job, host)
     t3.validate_status(host, status)
+    t3.validate_access(host, details)
+    observed = receipts.project(dict(host=host, observed=observed))["observed"]
+    if policy and (route.get("fallback_for") or job["role"] in (policy["approval"] or {}).get("roles", [])):
+        if not structured:
+            raise ValueError("authorized routes require a typed receipt")
+        if route.get("fallback_for") and host.get("clientRequestId") != request_id:
+            raise ValueError("fallback must identify the new request")
+        if status in ("completed", "partial") or route.get("fallback_for") and status != "running":
+            routing.exact(identities, route["target"], observed)
+    digest = receipts.digest(host, status, observed, summary, metrics, adopt)
+    previous = details.get("receipt_v1")
+    if status == "running" and previous and previous["structured"] != structured:
+        raise ValueError("conflicting T3 launch receipt format")
+    if previous and previous["digest"] == digest:
+        if job["status"] == "completed" and usage.current_mismatch(registry, job, details.get("metrics", {})):
+            raise ValueError("completed agent usage model mismatch")
+        with life._live(registry, row) as db:
+            if (_job(db, task_id, request_id)[0] != job or previous["generation"] != generation
+                    or previous["stored_status"] != job["status"]):
+                raise ValueError("stale T3 replay")
+            return previous["event"]
+    if details.get("repaired_v1") and host.get("status") != details["repaired_v1"]:
+        raise ValueError("contradictory repaired T3 settlement")
+    if status == "running" and (previous and previous["structured"]
+                                or structured and (metrics is not None or summary is not None)):
+        raise ValueError("conflicting T3 launch receipt")
+    if structured:
+        if observed is not None or status == "completed":
+            t3.validate_observed(details["launch"]["target"], observed)
+        if observed is not None:
+            observed = {**observed, "options": t3._options(observed.get("options"))}
+    if adopt:
+        if status != "completed" or job["status"] != "stopped":
+            raise ValueError("missing completed host evidence")
+    elif (job["run_id"] != row["run_id"] or job["generation"] != generation
+          or job["status"] not in ("dispatch_pending", "running")):
+        raise ValueError("no live reservation")
     event = dict(request_id=request_id, status=status, adopt=adopt)
     if status == "running" and observed is not None:
         try:
@@ -426,42 +475,82 @@ def record(registry, task_id, owner, generation, *, request_id, host, status, ob
         details["running_route"] = observed
     if status != "running":
         details.update(result=status, summary=life._text(summary), observed=observed)
-        metrics = {} if metrics is None else metrics
-        if not isinstance(metrics, dict) or any(
-                k not in ("inputTokens", "outputTokens", "cachedInputTokens", "tools", "repeats") or
-                (v is not None and (type(v) is not int or not 0 <= v < 2**63)) for k, v in metrics.items()):
-            raise ValueError("invalid child measurements")
-        if database is not None:
-            metrics = usage.child(dict(metrics, taskId=identities["t3_task_id"],
-                                       childThreadId=identities.get("thread_id")), database=database)
-        details["metrics"] = metrics
+        metrics = usage.with_explicit(details.get("metrics", {}), {} if metrics is None else metrics)
         problems = _check_result(registry, row, job, details, observed, metrics, host)
-        if (metrics.get("tools") or 0) >= 200 or (metrics.get("repeats") or 0) >= 5:
-            problems.append("tool budget exhausted")
-        details["problems"] = problems
-        if problems:
-            status = "failed"
-        event.update(status=status, problems=problems)
-    fingerprint = details["before"]["fingerprint"] if status == "completed" and not details["scope"] else None
-    with life.guard(registry, task_id, owner, generation, kind="agent_result", details=event,
-                    capture=status != "running", expected_fingerprint=fingerprint) as (db, run):
+    tree = [] if details["scope"] and status != "running" else None
+    fingerprint = (details["before"]["fingerprint"]
+                   if (status == "completed" or host.get("failureKind") == "provider")
+                   and not details["scope"] and not problems else None)
+    with registry.allocation_lock(), life.guard(
+            registry, task_id, owner, generation, kind="agent_result", details=event,
+            capture=status != "running", expected_fingerprint=fingerprint, tree=tree) as (db, run):
         from .verification import invalidate, unchanged
         unchanged(db, row)
-        if event.get("problems"):
-            invalidate(db, task_id)
-        _bind(db, job, identities)
+        if _job(db, task_id, request_id)[0] != job:
+            raise ValueError("concurrent receipt transition")
+        if status != "running":
+            thread = identities.get("thread_id")
+            automatic = usage.observations(registry, task_id, extra=[thread] if thread else ())
+            if adopt and not _adoptable(registry, task_id, request_id, automatic, thread=thread):
+                raise ValueError("missing completed host evidence")
+        _bind(registry, job, identities)
         now = time.time()
         if status != "running":
+            if tree is not None:
+                try:
+                    problems.extend(_check_writer(db, Path(row["path"]), job, details, host, tree))
+                except (ValueError, OSError):
+                    problems.append("changed inputs")
+            signal = budgets.progress(metrics, unchanged_writer=details.get("changed_files") == [])
+            if signal:
+                event["progress"] = details["progress"] = signal
+            if signal == "stop":
+                problems.append("tool budget exhausted")
+            details["problems"] = problems
+            if problems:
+                status = "failed"
+            event.update(status=status, problems=problems)
             # Host partial is terminal. Keep it out of recovery.unresolved, but require disposition.
-            db.execute("""INSERT INTO usage(task_id,run_id,agent_id,input_tokens,output_tokens,
-                        duration_s,source,details) VALUES(?,?,?,?,?,?,?,?)""",
-                       (task_id, job["run_id"], job["id"], metrics.get("inputTokens"), metrics.get("outputTokens"),
-                        max(0, now-job["created_at"]), "t3", safe_json(metrics)))
+            source = database if database is not None else automatic
+            metrics = usage.measure_child(dict(job, **identities), source, metrics, legacy=database is not None)
+            if database is not None and automatic is not None and thread:
+                # Manual metering cannot override an authorized host route observation.
+                models = usage._models(usage.turns(automatic, thread))
+                if models - {job["model"]}:
+                    metrics["usageModels"] = sorted(models.union(metrics.get("usageModels", ())))
+            if usage.route_mismatch(job["model"], metrics):
+                if "route mismatch" not in problems:
+                    problems.append("route mismatch")
+                event["status"] = status = "failed"
+            if "route mismatch" in problems or metrics.get("conflict"):
+                metrics.update(conflict=True, usageCoverage="conflict", **dict.fromkeys(usage._FIELDS))
+            details["metrics"] = metrics
+            event["agent_id"] = job["id"]
+            if isinstance(observed, dict) and not problems:
+                event["executed_model"] = observed.get("executedModel")
+            if route.get("fallback_for"):
+                event["fallback_v1"] = dict(request=route["fallback_for"], identities=identities,
+                                             observed=observed)
+            if details.get("changed_files"):
+                event["edit_v1"] = True
+            if policy and "fallback" in policy["roles"][job["role"]] and not route.get("fallback_for"):
+                proof = routing.failure(job, identities, details, host, tree, structured)
+                if proof and len(outstanding(db, task_id)) == 1:
+                    event["provider_failure_v1"] = proof
+            usage.save(db, job, metrics, max(0, now-job["created_at"]))
+            usage.update(registry, task_id, parents_only=True, source=automatic)
             if job["work_item_id"]:
                 db.execute("UPDATE work_items SET status=? WHERE id=?",
                            ("completed" if status == "completed" else "blocked", job["work_item_id"]))
+        if event.get("problems"):
+            invalidate(db, task_id)
+        stored_status = "failed" if status == "partial" else status
+        if status == "completed" and not details["scope"]:
+            event["reviewer_v1"] = reviews.reviewer(dict(job, **identities), details)
+        details["receipt_v1"] = dict(digest=digest, generation=generation, structured=structured,
+                                     stored_status=stored_status, event=event)
         db.execute("UPDATE agents SET status=?,details=?,updated_at=? WHERE id=?",
-                   ("failed" if status == "partial" else status, safe_json(details), now, job["id"]))
+                   (stored_status, safe_json(details), now, job["id"]))
         return event
 
 

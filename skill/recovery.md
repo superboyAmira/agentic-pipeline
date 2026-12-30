@@ -31,9 +31,16 @@ Before long waits renew the lease. Save milestones with
 `mutate checkpoint --note "$state" --next-action "$next"`. Record goal,
 constraints, decisions, current step, accepted work, attempts, inspected
 changes, last full verification, risks and exact next action. Never capture
-unexplained edits as approved. At 70% of available context checkpoint and
-reduce reads. At 85% or before compaction, whichever comes first, stop new
-dispatches, reconcile active work and use `--pre-compaction`. Honor tighter
+unexplained edits as approved. For the first inspected parent edit use
+`mutate checkpoint --edit --note "$state" --next-action "$next"` while idle,
+before another transition captures the delta. For context guidance use
+`ap next "$id" --window "$window" --context "$context"` only with explicit
+permission. The ephemeral JSON fields are `source` (t3), `consent` (true),
+`session` (current thread ID), `model` (gpt-6.3-astra), `window`, `used`
+(integer counts) and `at` (Unix seconds within the last minute). Use actual
+host values. Summarize at 60%, prepare at 75%, checkpoint at 85% and use
+`--pre-compaction` by 90% or before compaction, whichever comes first.
+Stop new dispatches and reconcile active work before compaction. Honor tighter
 limits. If occupancy is unavailable checkpoint at each transition and before
 a context-heavy operation. Context percentages are operational thresholds,
 never billable usage. For an intentional stop use `mutate pause --reason "$why"`
@@ -88,10 +95,14 @@ reconstruct a missing plan silently or restart completed work.
 
 This example assumes a paused generation 3, unchanged files, no unresolved
 jobs and no running checks. Verify permission for the new session and claim
-it once. For a handoff use the exact designated owner.
+it once. For a handoff use the exact designated owner. Set `thread_id` and
+`environment_id` to the actual T3 IDs of the **new parent session**. Missing
+identity can leave parent usage unknown and block dispatch under hard token
+budgets. Never copy the previous parent's or a child's IDs.
 
 ```bash
-ap resume AL-007 --owner next-parent --generation 3
+ap resume AL-007 --owner next-parent --generation 3 \
+  --thread-id "$thread_id" --environment-id "$environment_id"
 ```
 
 For an interrupted owner, first prove the **specific previous run** stopped
@@ -110,6 +121,7 @@ confirmed stopped check and inspected edits. Use only the flags that apply.
 
 ```bash
 ap resume AL-007 --owner next-parent --generation 3 \
+  --thread-id "$thread_id" --environment-id "$environment_id" \
   --stopped '{"owner":"old-parent","run_id":"old-run","status":"stopped","source":"operator confirmed termination"}' \
   --jobs '[{"request_id":"pipeline:abc","taskId":"native-id","childRunId":"native-run","status":"completed","workState":"result_available","hasPendingChildRuns":false,"source":"T3 terminal receipt"}]' \
   --checks '[{"verification_id":"ID","status":"stopped","source":"operator confirmed check process exited"}]' \
@@ -139,7 +151,7 @@ Recheck per-task access and restore the helpers.
 
 - Recheck `pending_results` after takeover. For `adopt_or_discard` inspect
   scope, actual execution and the settled host receipt as in roles.md, then use
-  `mutate record --adopt --request-id "$request" --status completed --host "$host" --observed "$observed" --summary "$summary"`.
+  `printf '%s' "$terminal_json" | mutate receipt --adopt --request-id "$request" --status completed`.
   Inspect the result for problems. Explicitly discard unusable terminal
   attempts with reasons after checking their effects. Never replay accepted
   work. Host completion alone cannot approve an item.
@@ -148,6 +160,27 @@ Recheck per-task access and restore the helpers.
   Run fresh full verification after takeover. Inspect `stage-report` and,
   during step 4, `batch` before continuing the first unfinished obligation.
   A changed generation, stale proof or conflict requires renewed inspection.
+
+## Historical identity repair
+
+Transfer the native IDs exactly as described in roles.md. For large job
+lists use stdin and include the other required evidence.
+
+```bash
+printf '%s' "$jobs_json" | ap resume "$id" --owner "$next_owner" --generation "$old_generation" \
+  --thread-id "$thread_id" --environment-id "$environment_id" --jobs -
+```
+
+Never decode IDs from a thread link.
+For a suspected historical live binding error, only with authorized local
+metering, inspect the original dispatch and both completed host nodes using
+`ap reconcile "$id" --request-id "$request"`. Compare the proposed IDs with
+the exact settled native receipt. The live owner can then run
+`printf '%s' "$terminal_json" | mutate repair --request-id "$request" --reason "$basis"`.
+Supply a separate completed receipt after repair. For an atomic takeover
+include `repair_reason` on the corresponding completed job proof. Inspect
+the audit event and reverify. Never repair a typed receipt, infer missing
+evidence, substitute tasks or reuse a retired identity.
 
 ## Local operations
 
@@ -180,3 +213,62 @@ Recheck per-task access and restore the helpers.
   and after acceptance. Treat input drift as an evaluation error.
   Runs use disposable clones. Isolation is insufficient for hostile code.
   An evaluation supplies evidence only and cannot approve production work.
+
+For manual recovery keep an offline consistent copy of the matching
+registry directory including its artifact inventory and bytes. Verify
+integrity and every checksum before use. Recover project source separately.
+Keep private backups outside Git. Never restore SQLite alone over a profile.
+
+## Repeatable regressions
+
+Run only authorized registered cases. A suite records its ordered manifest,
+candidate SHAs and fresh attempt IDs before executing any check. Each
+repetition uses a separate disposable checkout. With no `--case` it selects
+all cases by name. Use unique labels, one to 100 repetitions and at most
+1000 attempts. Use `--order reverse` to reverse each pass.
+
+```bash
+ap evals suite --label baseline-1 --case case1 --repetitions 2 --order listed
+ap evals suite --label candidate-1 --case case1 --repetitions 2 --candidate "$committed_descendant"
+ap evals report --label candidate-1
+ap evals compare baseline-1 candidate-1
+ap evals unresolved
+```
+
+Check manifest failures, measured attempts, missing outcomes and per-case
+deltas. Exit 1 means no complete pass. Interruptions invalidate the series.
+Never reuse partial results or resume a crash row. For an unresolved suite,
+use the manifest ID. For a standalone attempt use its run ID. Independently
+prove the exact runner and every descendant stopped. Verify the PID when
+available. Only then supply a JSON object with matching `id`, `status` of
+`stopped`, a nonsecret `source` reference and `childrenStopped` set to true.
+
+```bash
+ap evals recover "$run_id" --stopped "$stopped_json"
+ap evals unresolved
+```
+
+Recovery marks unfinished work incomplete. It never removes unknown paths.
+Inspect any remaining copies separately and rerun under a fresh label.
+
+## Reading operational measurements
+
+`ap stats "$id"` returns `operations` for the selected profile. The private
+dashboard summarizes the same snapshot. Window bounds are Unix seconds
+from creation to terminal finish or observation, including waits. Durations
+are seconds. Ratios are fractions. Missing evidence, ambiguous intervals
+crossing ownership boundaries and zero denominators give unknown values.
+
+- First edit measures elapsed time to the first explicit changed-file
+  receipt or inspected parent edit checkpoint. First green uses the first
+  completed full pass event. Neither uses the start of a check or dispatch.
+- Stage durations use completed steps within one run. Review overhead divides
+  the sum for steps 5 through 8 by elapsed time. Utilization divides the
+  union of settled child reservation-to-result intervals by elapsed time,
+  per task and role. This measures occupied time including host waits.
+- Retries count attempt numbers above one. Rework divides fixer attempts
+  by all attempts. Reviewed findings count distinct findings with verdicts.
+- Parent and role shares divide measured input plus output by the complete
+  parent-plus-child total. Check measured runs and requests, model coverage,
+  timed attempts, consumed and reserved amounts and unknown budget entries
+  independently. A missing model cannot identify an executed route.

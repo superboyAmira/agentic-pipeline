@@ -259,7 +259,7 @@ def _lex_words(segment: str) -> tuple:
     return words, redirects
 
 
-def _unwrap_wrappers(argv: list, *, directories=None) -> tuple:
+def _unwrap_wrappers(argv: list, *, directories=None, executables=None) -> tuple:
     """Strip assignments and wrapper commands; return (effective argv, error reason or '')."""
     args = list(argv)
     while args:
@@ -275,6 +275,8 @@ def _unwrap_wrappers(argv: list, *, directories=None) -> tuple:
                 tok = args.pop(0)
                 balance += tok.count("(") - tok.count(")")
             continue
+        if executables is not None and head not in _KEYWORDS:
+            executables.append(head)
         if base in _KEYWORDS:
             args.pop(0)
             continue
@@ -326,7 +328,11 @@ def _unwrap_wrappers(argv: list, *, directories=None) -> tuple:
         if base in ("command", "builtin", "exec", "nohup", "setsid", "unbuffer"):
             args.pop(0)
             while args and args[0].startswith("-"):
-                args.pop(0)
+                flag = args.pop(0)
+                if flag == "--":
+                    break
+                if base == "exec" and not re.fullmatch("-[cl]+", flag):
+                    return [], "ambiguous exec options"
             continue
         if base == "nice":
             args.pop(0)
@@ -998,6 +1004,13 @@ def _check_command(words: list, depth: int) -> str:
     if first == "{":
         return _check_text(" ".join(words[1:]), depth + 1)
     args, reason = _unwrap_wrappers(words)
+    # Check user commands here. Inventory detection also unwraps the trusted
+    # environment constructed by the isolated evaluation runner.
+    prefix = words[:len(words) - len(args) + 1]
+    if args and args[0] in ("export", "declare", "typeset", "local", "readonly"):
+        prefix = words
+    if any(word.startswith(("PATH=", "PATH+=")) for word in prefix):
+        return "cannot validate executables with a custom PATH"
     if reason:
         return reason
     if not args:

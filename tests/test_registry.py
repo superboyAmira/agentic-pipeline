@@ -101,6 +101,17 @@ class RegistryTests(unittest.TestCase):
             with self.reg.allocation_lock():
                 self.fail("nested lock")
 
+    def test_finding_links_and_severity_are_immutable_after_reopen(self):
+        self.db.execute("INSERT INTO findings(id,task_id,severity,details) VALUES('issue','AL-001','major',?)",
+                        (json.dumps(dict(duplicate_of="root")),))
+        db = self.open_registry().db
+        db.execute("UPDATE findings SET status='confirmed'")
+        for sql in ("UPDATE findings SET severity='info'", "UPDATE findings SET details='{}'",
+                    "INSERT OR REPLACE INTO findings(id,task_id) VALUES('issue','AL-001')"):
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "immutable finding"):
+                db.execute(sql)
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 1)
+
     def test_append_only_events(self):
         event_id = self.reg.event("AL-001", "start", {"secret": "hidden", "transcript": "raw"})
         row = self.db.execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone()
@@ -344,3 +355,17 @@ class RegistryTests(unittest.TestCase):
                 snapshot_changes(self.reg, "AL-001", path, opt_in=True)
             file.unlink()
         self.assertIsNone(self.db.execute("SELECT * FROM artifacts").fetchone())
+
+    def test_projection_permission_scoped_persistent_and_audited(self):
+        self.assertFalse(self.reg.projection_enabled())
+        with self.assertRaises(ValueError):
+            self.reg.projection_consent(1)
+        self.reg.projection_consent(True)
+        self.assertTrue(self.open_registry().projection_enabled())
+        self.assertFalse(self.open_registry(profile="WORK").projection_enabled())
+        self.reg.projection_consent(False)
+        self.assertFalse(self.reg.projection_enabled())
+        self.assertEqual([json.loads(row[0]) for row in self.db.execute(
+            "SELECT details FROM events WHERE kind='projection_consent' ORDER BY id")],
+            [{"enabled": True}, {"enabled": False}])
+        self.assertEqual(SCHEMA_VERSION, 1)

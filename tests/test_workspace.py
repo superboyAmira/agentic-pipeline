@@ -54,6 +54,12 @@ class WorkspaceTest(unittest.TestCase):
     def snapshot(self):
         return inspect_workspace(self.root)
 
+    def test_git_inspection_timeout_is_bounded(self):
+        with patch("pipeline.workspace.subprocess.run", side_effect=subprocess.TimeoutExpired("git", 1)) as run:
+            with self.assertRaisesRegex(ValueError, "timed out"):
+                self.snapshot()
+        self.assertTrue(0 < run.call_args.kwargs["timeout"] <= 60)
+
     def test_inspection_batches_git_reads_and_preserves_fingerprint(self):
         staged = self.root / "? staged\tfile"
         staged.write_bytes(b"staged")
@@ -74,6 +80,27 @@ class WorkspaceTest(unittest.TestCase):
             state = self.snapshot()
         self.assertEqual(state["fingerprint"], expected.hexdigest())
         self.assertLessEqual(run.call_count, 5)
+
+    def test_single_pass_tree_matches_legacy_stage_and_content_framing(self):
+        from pipeline import workspace
+        self.git("update-index", "--assume-unchanged", "tracked")
+        self.tracked.write_bytes(b"edit")
+        extra = self.root / "? untracked"
+        extra.write_bytes(b"other")
+        extra.chmod(0o640)
+        self.tracked.chmod(0o600)
+        meta = self.git("ls-files", "--stage", "-v", "-z").encode().split(b"\t")[0]
+        def expected(path, stage):
+            content = b"file:%o:" % (path.stat().st_mode & 0o7777) + hashlib.sha256(path.read_bytes()).digest()
+            return hashlib.sha256(stage + b"\0" + content).hexdigest()
+        tree = []
+        with patch.object(workspace, "_content", wraps=_content) as reads:
+            proof = inspect_workspace(self.root, proof_only=True, tree=tree)
+        self.assertEqual(reads.call_count, 2)
+        self.assertEqual(dict(tree), {extra.name: expected(extra, b""), "tracked": expected(self.tracked, meta)})
+        self.assertEqual(proof["fingerprint"], self.snapshot()["fingerprint"])
+        self.assertNotIn("dirty", proof)
+        self.assertNotIn("remote", proof)
 
     def test_newline_in_root_keeps_directory_identity_and_rejects_nested_paths(self):
         self.root = self.root.rename(self.home / "repo with\nnewline")

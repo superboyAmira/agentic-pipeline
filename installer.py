@@ -17,9 +17,9 @@ import zipfile
 SOURCE = Path(__file__).resolve().parent
 NAME = "agentic-pipeline"
 MODULES = (
-    "__init__", "__main__", "analytics", "artifacts", "batch", "checks", "cli",
-    "config", "dashboard", "dispatch", "evals", "legacy", "lifecycle",
-    "operator_commands", "policy", "privacy", "recovery", "registry", "settings", "t3",
+    "__init__", "__main__", "acceptance", "analytics", "artifacts", "batch", "budgets", "checks", "cli",
+    "config", "dashboard", "dispatch", "evals", "guidance", "legacy", "lifecycle", "mutations",
+    "operations", "operator_commands", "policy", "privacy", "receipts", "recovery", "registry", "reviews", "routing", "settings", "t3",
     "task_commands", "usage", "verification", "workflow", "workflow_commands", "workspace",
 )
 DOCS = ("SKILL.md", "workflow.md", "roles.md", "recovery.md")
@@ -205,7 +205,7 @@ def install(action, home):
     new_root = not os.path.lexists(root)
     current, previous = inspect_install(root, links)
     if action == "uninstall":
-        if current:
+        if not new_root:
             uninstall(root, links)
         return "Uninstalled. Profiles, checkouts and settings retained."
     dependencies()

@@ -53,6 +53,18 @@ class RecoveryTest(Fixture):
         with self.assertRaises(ValueError):
             life.heartbeat(self.registry, *self.identity)
 
+    def test_journal_activity_does_not_duplicate_or_supersede_checkpoint(self):
+        self.new()
+        self.call("checkpoint", *self.flags, "--note", "durable", "--next-action", "verify")
+        self.call("heartbeat", *self.flags)
+        self.call("decision", *self.flags, "--scope", "plan", "--verdict", "defer", "--reason", "check")
+        self.restart()
+        self.assertEqual([r[0] for r in self.registry.db.execute("SELECT status FROM checkpoints ORDER BY rowid")],
+                         ["new", "checkpoint"])
+        self.assertEqual([r[0] for r in self.registry.db.execute("SELECT kind FROM events ORDER BY id")],
+                         ["new", "checkpoint", "heartbeat", "decision"])
+        self.assertEqual(self.call("recovery", self.task)["checkpoint"]["note"], "durable")
+
     def test_expiry_is_not_owner_evidence(self):
         run = self.new()["run_id"]
         self.registry.db.execute("UPDATE leases SET expires_at=0")
@@ -259,3 +271,11 @@ class RecoveryTest(Fixture):
             recovery.resume(self.registry, self.task, "two", 1, jobs=evidence)
         self.assertEqual(self.call("recovery", self.task, "--job-offset", 100)["next_action"],
                          "reconcile_jobs")
+
+    def test_takeover_refuses_changed_budget_even_with_no_jobs(self):
+        self.new("--budgets", '{"max_input_tokens":4}')
+        self.call("pause", *self.flags, "--reason", "switch")
+        self.registry.db.execute("UPDATE tasks SET details=json_remove(details,'$.budgets.max_input_tokens')")
+        with self.assertRaisesRegex(ValueError, "digest"):
+            recovery.resume(self.registry, self.task, "two", 1)
+        self.assertEqual(life.state(self.registry.db, self.task)["generation"], 1)

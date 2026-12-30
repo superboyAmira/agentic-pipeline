@@ -8,6 +8,8 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
+GIT_TIMEOUT = 30
+
 
 def git_environment():
     """Keep inspection and nested check commands on the caller-selected checkout."""
@@ -21,7 +23,10 @@ def _git(root: Path, *args: str, absent=()) -> bytes:
     try:
         result = subprocess.run(
             ["git", *args], cwd=root, capture_output=True, env=git_environment(), stdin=subprocess.DEVNULL,
+            timeout=GIT_TIMEOUT,
         )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("Git inspection timed out") from exc
     except OSError as exc:
         raise ValueError("Git inspection unavailable") from exc
     if result.returncode in absent:
@@ -56,6 +61,15 @@ def _remote(url: str) -> str | None:
         return None
 
 
+def file_content(mode: int, digest: bytes) -> bytes:
+    return b"file:%o:" % stat.S_IMODE(mode) + digest
+
+
+def writer_digest(index: bytes, content: bytes) -> str:
+    """Preserve the exact index flags, NUL separator and framed workspace content."""
+    return hashlib.sha256(index + b"\0" + content).hexdigest()
+
+
 def _content(root: Path, raw: bytes) -> bytes:
     path = root / os.fsdecode(raw)
     # A tracked directory may have been replaced by a link. Never read its target.
@@ -75,10 +89,10 @@ def _content(root: Path, raw: bytes) -> bytes:
         raise ValueError("unsupported file type in workspace")
     with path.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").digest()
-    return b"file:%o:" % stat.S_IMODE(meta.st_mode) + digest
+    return file_content(meta.st_mode, digest)
 
 
-def _fingerprint(root: Path, head: str, branch: str | None) -> tuple[str, bool]:
+def _fingerprint(root: Path, head: str, branch: str | None, tree=None) -> tuple[str, bool]:
     digest = hashlib.sha256()
 
     def add(data: bytes | bytearray):
@@ -89,22 +103,28 @@ def _fingerprint(root: Path, head: str, branch: str | None) -> tuple[str, bool]:
     add(os.fsencode(branch or ""))
     listing = _git(root, "ls-files", "--stage", "-v", "-z", "--cached", "--others", "--exclude-standard")
     index = bytearray()
-    names = set()
+    names = {}
     hidden = False
     for record in listing.split(b"\0")[:-1]:
         if record.startswith(b"? "):
-            names.add(record[2:])
+            names.setdefault(record[2:], b"")
             continue
         # Preserve the exact staged stream, including flags and conflict stages.
         index.extend(record)
         index.append(0)
-        names.add(record.split(b"\t", 1)[1])
+        meta, name = record.split(b"\t", 1)
+        if tree is not None and names.get(name):
+            raise ValueError("ambiguous index")
+        names[name] = meta
         # Porcelain status can hide changes behind skip-worktree or assume-unchanged.
         hidden = hidden or record[:1].islower() or record.startswith(b"S ")
     add(index)
     for name in sorted(names):
         add(name)
-        add(_content(root, name))
+        content = _content(root, name)
+        add(content)
+        if tree is not None:
+            tree.append([os.fsdecode(name), writer_digest(names[name], content)])
     return digest.hexdigest(), hidden
 
 
@@ -129,7 +149,7 @@ def _checkout_info(root: Path) -> tuple[str, str, str, str]:
     )
 
 
-def inspect_workspace(path: Path) -> dict:
+def inspect_workspace(path: Path, *, proof_only=False, tree=None) -> dict:
     """Inspect exactly this checkout, never a parent of a missing or nested root."""
     try:
         root = path.resolve(strict=True)
@@ -142,17 +162,20 @@ def inspect_workspace(path: Path) -> dict:
         common_id, git_dir_id = _directory_id(common), _directory_id(admin)
         ref = _text(root, "symbolic-ref", "-q", "HEAD", absent=(1,))
         branch = ref.removeprefix("refs/heads/") or None
-        remote = _text(root, "config", "--get", "remote.origin.url", absent=(1,))
-        status = _git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all")
-        fingerprint, hidden = _fingerprint(root, head, branch)
+        if not proof_only:
+            remote = _text(root, "config", "--get", "remote.origin.url", absent=(1,))
+            status = _git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+        fingerprint, hidden = _fingerprint(root, head, branch, tree)
         if (root_id, common_id, git_dir_id) != tuple(_directory_id(p) for p in (root, common, admin)):
             raise ValueError("workspace identity changed during inspection")
-        return {
+        result = {
             "path": str(root), "common_dir": str(common), "root_id": root_id,
             "common_dir_id": common_id, "git_dir_id": git_dir_id,
-            "head": head, "branch": branch, "remote": _remote(remote),
-            "dirty": bool(status) or hidden, "fingerprint": fingerprint,
+            "head": head, "branch": branch, "fingerprint": fingerprint,
         }
+        if not proof_only:
+            result.update(remote=_remote(remote), dirty=bool(status) or hidden)
+        return result
     except (OSError, RuntimeError) as exc:
         raise ValueError("workspace missing or unreadable") from exc
 
@@ -263,11 +286,11 @@ def verify_workspace(path: Path, proposal: dict, *, occupied=False) -> dict:
     return current
 
 
-def inspect_recorded(recorded: dict) -> dict:
+def inspect_recorded(recorded: dict, *, proof_only=False, tree=None) -> dict:
     """Validate checkout identity while allowing edits within the bound workspace."""
     if not isinstance(recorded.get("path"), str) or not Path(recorded["path"]).is_absolute():
         raise ValueError("missing recorded workspace")
-    current = inspect_workspace(Path(recorded["path"]))
+    current = inspect_workspace(Path(recorded["path"]), proof_only=proof_only, tree=tree)
     keys = ("path", "root_id", "git_dir_id", "common_dir", "common_dir_id", "branch", "head")
     if any(current[key] != recorded.get(key) for key in keys):
         raise ValueError("workspace identity or HEAD changed")

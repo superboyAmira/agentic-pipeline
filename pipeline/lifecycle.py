@@ -15,8 +15,9 @@ import re
 import time
 from uuid import uuid4
 
+from . import acceptance as criteria
 from .artifacts import write_artifact
-from .config import _layer, verification_requirements
+from .config import INVENTORY_PIN, _layer, verification_requirements
 from .privacy import redact, safe_json
 from .registry import Fence
 from .workspace import choose_workspace, inspect_recorded, verify_workspace
@@ -24,9 +25,12 @@ from .workspace import choose_workspace, inspect_recorded, verify_workspace
 
 TTL = 900
 WORKSPACE = "workspace"
+_PROTOCOL = "protocol:reliability-v1"
 BUDGET_DEFAULTS = dict(max_agents=64, max_parallel=3, max_retries=2, max_seconds=None, max_tokens=None)
 BUDGET_ALIASES = {"max_parallel_agents": "max_parallel", "max_retries_per_task": "max_retries",
-                  "max_duration_minutes": "max_seconds"}
+                  "max_duration_minutes": "max_seconds", "max_total_tokens": "max_tokens",
+                  "max_uncached_tokens": "max_uncached_input_tokens"}
+TOKEN_LIMITS = ("max_tokens", "max_input_tokens", "max_output_tokens", "max_uncached_input_tokens")
 
 
 def budget_limits(budgets):
@@ -34,9 +38,9 @@ def budget_limits(budgets):
     normalized = {}
     for key, value in budgets.items():
         name = BUDGET_ALIASES.get(key, key)
-        if name not in BUDGET_DEFAULTS:
+        if name not in BUDGET_DEFAULTS and name not in TOKEN_LIMITS:
             raise ValueError("unknown budget key")
-        if value is not None or BUDGET_DEFAULTS[name] is not None:
+        if value is not None or BUDGET_DEFAULTS.get(name) is not None:
             if type(value) is not int or value < 0:
                 raise ValueError(f"expected nonnegative integer budget for {key}")
             if key == "max_duration_minutes":
@@ -99,7 +103,43 @@ def fence_for(row):
 
 
 def _resources(proposal):
-    return [WORKSPACE] + ["shared:" + name for name in proposal["resources"]]
+    resources = [WORKSPACE] + ["shared:" + name for name in proposal["resources"]]
+    if proposal.get("reliability_v1"):
+        resources.append(_PROTOCOL)
+    if proposal.get("routing_v1"):
+        resources.append("protocol:routing-v1")
+    if proposal.get("reviews_v1"):
+        resources.append("protocol:reviews-v1")
+    if proposal.get("acceptance_v1"):
+        resources.append("protocol:acceptance-v1")
+    return resources
+
+
+def protect_acceptance(db, row):
+    if row["details"]["proposal"].get("acceptance_v1"):
+        return
+    db.execute("UPDATE tasks SET details=json_set(details,'$.proposal.acceptance_v1',1) WHERE id=?",
+               (row["task_id"],))
+    db.execute("""INSERT INTO leases(workspace_id,resource,task_id,run_id,owner,generation,expires_at)
+                  SELECT workspace_id,'protocol:acceptance-v1',task_id,run_id,owner,generation,expires_at
+                  FROM leases WHERE task_id=? AND resource=?""", (row["task_id"], WORKSPACE))
+
+
+def _protect_protocol(db, row, kind):
+    # Pre-upgrade binaries compare the exact lease set before dispatch or takeover.
+    # An additional workspace-local lease makes those transitions fail closed. It
+    # expires, transfers and is released with the other resources, never globally.
+    if row["details"]["proposal"].get("reliability_v1"):
+        return
+    if kind not in ("dispatch_pending", "agent_result", "identity_repaired", "usage_refreshed", "resume"):
+        return
+    if not db.execute("SELECT 1 FROM agents WHERE task_id=?", (row["task_id"],)).fetchone():
+        return
+    db.execute("""UPDATE tasks SET details=json_set(details,'$.proposal.reliability_v1',1)
+                  WHERE id=?""", (row["task_id"],))
+    db.execute("""INSERT INTO leases(workspace_id,resource,task_id,run_id,owner,generation,expires_at)
+                  SELECT workspace_id,?,task_id,run_id,owner,generation,expires_at FROM leases
+                  WHERE task_id=? AND resource=?""", (_PROTOCOL, row["task_id"], WORKSPACE))
 
 
 def _reservations(db, row):
@@ -134,10 +174,12 @@ def _start(db, task_id, workspace_id, mode, owner, generation, ttl, proposal, st
         if label is not None:
             _label(label, "session identity")
     _label(owner, "owner")
+    if thread_id and db.execute("SELECT 1 FROM agents WHERE thread_id=?", (thread_id,)).fetchone():
+        raise ValueError("cannot reuse a child as parent")
     expires = _expiry(ttl)
-    db.execute("""INSERT INTO runs(id,task_id,workspace_id,status,mode,owner,generation)
-                  VALUES(?,?,?,?,?,?,?)""",
-               (run_id, task_id, workspace_id, status, mode, owner, generation))
+    db.execute("""INSERT INTO runs(id,task_id,workspace_id,status,mode,owner,generation,started_at)
+                  VALUES(?,?,?,?,?,?,?,?)""",
+               (run_id, task_id, workspace_id, status, mode, owner, generation, time.time()))
     db.execute("""INSERT INTO sessions(id,task_id,run_id,thread_id,environment_id,owner,generation,status)
                   VALUES(?,?,?,?,?,?,?,?)""",
                (_id(), task_id, run_id, thread_id, environment_id, owner, generation, status))
@@ -158,15 +200,19 @@ def _result(row):
 def _record(registry, db, row, kind, details=None, current=None):
     task_id, run_id = row["task_id"], row["run_id"]
     fence = fence_for(row)
+    _protect_protocol(db, row, kind)
     if current:
         db.execute("UPDATE workspaces SET details=?,fingerprint=? WHERE id=?",
                    (safe_json(current), current["fingerprint"], row["workspace_id"]))
     recorded = current or row["workspace"] or {}
     db.execute("UPDATE tasks SET updated_at=? WHERE id=?", (time.time(), task_id))
-    db.execute("""INSERT INTO checkpoints(id,task_id,run_id,generation,status,fingerprint,details)
+    # Ordinary journal entries do not acknowledge edits or supersede recovery notes.
+    if kind in ("new", "bind", "checkpoint", "pre_compaction", "paused", "handoff",
+                "resume", "abandoned", "accepted", "step_finished"):
+        db.execute("""INSERT INTO checkpoints(id,task_id,run_id,generation,status,fingerprint,details)
                   VALUES(?,?,?,?,?,?,?)""",
-               (_id(), task_id, run_id, row["generation"], kind, recorded.get("fingerprint"),
-                safe_json(details or {})))
+                   (_id(), task_id, run_id, row["generation"], kind, recorded.get("fingerprint"),
+                    safe_json(details or {})))
     registry.event(task_id, kind, details, run_id=run_id, db=db, fence=fence)
     registry.check_fence(fence)
 
@@ -210,6 +256,9 @@ def _requirements(details):
     if not isinstance(details, dict) or not all(key in details for key in fields):
         raise ValueError("missing task requirements")
     values = {key: details[key] for key in fields}
+    for key in ("acceptance", "review_policy", "routing_v1"):
+        if key in details:
+            values[key] = details[key]
     encoded = json.dumps(values, sort_keys=True, ensure_ascii=False, allow_nan=False)
     return values, hashlib.sha256(encoded.encode()).hexdigest()
 
@@ -217,7 +266,7 @@ def _requirements(details):
 def requirements(registry, task_id):
     """Read the original task inputs even after the lease has been released."""
     rows = registry.db.execute("""
-        SELECT t.details, e.details AS creation FROM tasks t
+        SELECT t.details,t.mode, e.details AS creation FROM tasks t
         LEFT JOIN events e ON e.task_id=t.id AND e.kind='new' WHERE t.id=?
     """, (task_id,)).fetchmany(2)
     if not rows:
@@ -232,6 +281,17 @@ def requirements(registry, task_id):
     verified = "requirements_digest" in creation
     if verified and creation["requirements_digest"] != digest:
         raise ValueError("task requirements digest mismatch")
+    policy = creation.get("routing_v1")
+    if "routing_v1" in values and (not policy or values["routing_v1"] != policy):
+        raise ValueError("unverified task routing requirements")
+    if policy is not None:
+        if (not verified or not isinstance(policy, dict)
+                or policy.get("limits") != budget_limits(values["budgets"])
+                or policy.get("approval") and ("routing_v1" not in values or policy["mode"] != row["mode"])):
+            raise ValueError("unverified task routing requirements")
+        values["routing_v1"] = policy
+    if not verified and ("acceptance" in values or "review_policy" in values):
+        raise ValueError("unverified task acceptance requirements")
     return {"task_id": task_id, **redact(values), "verified": verified, "digest": digest if verified else None}
 
 
@@ -252,16 +312,20 @@ def _allocation(registry, details, path, *, binding=False):
 
 
 def new(registry, path: Path, goal, owner, *, mode="full", constraints=(), budgets=None,
-        restrictions=None, plan=None, items=(), resources=(), allowed_resources=(),
-        base=None, dependent=False, integration=None, ttl=TTL, thread_id=None, environment_id=None):
+        restrictions=None, acceptance=None, review_policy="strict", plan=None, items=(), resources=(), allowed_resources=(),
+        base=None, dependent=False, integration=None, ttl=TTL, thread_id=None, environment_id=None,
+        routes=None, benchmark=False):
     """Reserve an inspected checkout or persist the exact T3 worktree request."""
+    from . import reviews, routing
     goal = _text(goal)
+    if review_policy not in reviews.POLICIES:
+        raise ValueError("unknown review policy")
     _label(mode, "mode")
     if not isinstance(constraints, (tuple, list)) or (items and plan is None):
         raise ValueError("expected constraints list and a plan for work items")
     if any(value is not None and not isinstance(value, dict) for value in (budgets, restrictions)):
         raise ValueError("expected JSON objects for budgets and restrictions")
-    budget_limits(budgets or {})
+    limits = budget_limits(budgets or {})
     restrictions = _layer(restrictions, "restrictions")
     if redact(restrictions) != restrictions:
         raise ValueError("unsafe restrictions")
@@ -269,9 +333,21 @@ def new(registry, path: Path, goal, owner, *, mode="full", constraints=(), budge
         "SELECT w.path FROM workspaces w JOIN leases l ON l.workspace_id=w.id WHERE w.status='bound'")]
     details = {"goal": goal, "constraints": [_text(c) for c in constraints], "budgets": budgets or {},
                "restrictions": restrictions}
+    if routes is not None or benchmark:
+        details["routing_v1"] = dict(routing.freeze(mode, routes, benchmark), limits=limits)
+    if review_policy != "strict":
+        details["review_policy"] = reviews.policy(review_policy, mode)
+    if acceptance is not None:
+        details["acceptance"] = criteria.validate(acceptance, mode)
     for busy in (occupied, True):
         proposal = choose_workspace(path, busy, base, dependent, integration=integration,
                                     resources=resources, allowed_resources=allowed_resources)
+        if routes is not None or benchmark:
+            proposal["routing_v1"] = 1
+        if "review_policy" in details:
+            proposal["reviews_v1"] = 1
+        if any(limits.get(k) is not None for k in TOKEN_LIMITS):
+            proposal["reliability_v1"] = 1
         proposal["base"] = base or (proposal["branch"] if proposal["mode"] == "reuse" else None)
         if redact(proposal) != proposal:
             raise ValueError("unsafe workspace proposal")
@@ -295,6 +371,14 @@ def _reserve(registry, details, path, owner, mode, plan, items, ttl, thread_id, 
                        (project, Path(proposal["source_path"]).name, proposal["source_path"],
                         proposal["common_dir"], current and redact(current["remote"])))
         workspace = _workspace(db, project, proposal, current)
+        from . import settings
+        pins = settings.pins(settings.load_layers(db, dict(project_id=project, workspace_id=workspace)),
+                             details.get("acceptance", {}))
+        if pins:
+            details["check_pins"] = pins
+        if (pins or "acceptance" in details or INVENTORY_PIN in details.get("verification_requirements", [])
+                or any("inventory" in s for s in details["restrictions"].get("steps", []))):
+            proposal["acceptance_v1"] = 1
         number = db.execute(
             "SELECT COALESCE(MAX(CAST(substr(id,4) AS INTEGER)),0)+1 FROM tasks").fetchone()[0]
         generation = db.execute("SELECT COALESCE(MAX(generation),0)+1 FROM runs WHERE workspace_id=?",
@@ -308,7 +392,15 @@ def _reserve(registry, details, path, owner, mode, plan, items, ttl, thread_id, 
         if plan is not None:
             _plan(registry, db, row, plan, items)
         _, digest = _requirements(row["details"])
-        _record(registry, db, row, "new", {"host_action": proposal["handoff"], "requirements_digest": digest})
+        from . import reviews, routing
+        policy = details.get("routing_v1") or dict(routing.freeze(mode), limits=budget_limits(details["budgets"]))
+        event = dict(host_action=proposal["handoff"], requirements_digest=digest,
+                     review_policy=details.get("review_policy", reviews.policy("strict", mode)),
+                     routing_v1=policy, pins_digest=settings.layers_digest(pins))
+        if current:
+            event["baseline_digest"] = settings.layers_digest(details["verification_requirements"])
+            event["scripts_digest"] = settings.script_digest(Path(current["path"]), details)
+        _record(registry, db, row, "new", event)
         result = _result(row)
         if not current:
             result["host_action"] = proposal["handoff"]
@@ -328,11 +420,19 @@ def _check_owner(row, owner, generation):
         raise ValueError("stale or expired lease")
 
 
-def inspect_bound(row):
+def _bound_record(row):
     recorded = row["workspace"]
     if not recorded or row["path"] != recorded.get("path"):
         raise ValueError("workspace not bound")
-    return inspect_recorded(recorded)
+    return recorded
+
+
+def inspect_bound(row, *, tree=None):
+    return inspect_recorded(_bound_record(row), tree=tree)
+
+
+def bound_proof(row, *, tree=None):
+    return inspect_recorded(_bound_record(row), proof_only=True, tree=tree)
 
 
 @contextmanager
@@ -348,11 +448,14 @@ def _live(registry, row, *, release=False):
 
 @contextmanager
 def guard(registry, task_id, owner, generation, *, kind="transition", details=None,
-          capture=False, pending=False, finish=False, expected_fingerprint=None):
+          capture=False, pending=False, finish=False, expected_fingerprint=None, tree=None):
     """Yield (db, run_id) in one fenced write transaction. Never nest guards."""
     row = state(registry.db, task_id)
     _check_owner(row, owner, generation)
-    current = None if pending and not row["workspace"] else inspect_bound(row)
+    inspect = inspect_bound if capture else bound_proof
+    current = None
+    if not pending or row["workspace"]:
+        current = inspect(row) if tree is None else inspect(row, tree=tree)
     if expected_fingerprint is not None and (not current or current["fingerprint"] != expected_fingerprint):
         raise ValueError("workspace fingerprint changed before transition")
     with _live(registry, row, release=finish) as db:
@@ -384,7 +487,12 @@ def bind(registry, task_id, owner, generation, path: Path):
         db.execute("UPDATE tasks SET status='running',details=? WHERE id=?", (safe_json(details), task_id))
         db.execute("UPDATE runs SET status='running' WHERE id=?", (row["run_id"],))
         db.execute("UPDATE sessions SET status='running' WHERE run_id=?", (row["run_id"],))
-        _record(registry, db, row, "bind", current=current)
+        from . import settings
+        if INVENTORY_PIN in details["verification_requirements"]:
+            protect_acceptance(db, row)
+        event = dict(baseline_digest=settings.layers_digest(details["verification_requirements"]),
+                     scripts_digest=settings.script_digest(Path(current["path"]), details))
+        _record(registry, db, row, "bind", event, current=current)
         return _result(state(db, task_id))
 
 
@@ -394,11 +502,23 @@ def heartbeat(registry, task_id, owner, generation, *, ttl=TTL):
         return _result(state(db, task_id))
 
 
-def checkpoint(registry, task_id, owner, generation, *, note, next_action, pre_compaction=False):
+def checkpoint(registry, task_id, owner, generation, *, note, next_action, pre_compaction=False, edit=False):
     details = {"note": _text(note), "next_action": _text(next_action)}
     kind = "pre_compaction" if pre_compaction else "checkpoint"
+    fingerprint = None
+    if edit:
+        row = state(registry.db, task_id)
+        fingerprint = bound_proof(row)["fingerprint"]
+        if edit is not True or fingerprint == row["workspace"]["fingerprint"]:
+            raise ValueError("expected new inspected edit evidence")
+        details["edit_v1"] = True
     with guard(registry, task_id, owner, generation, kind=kind, details=details,
-               capture=True, pending=True) as (db, _):
+               capture=True, pending=True, expected_fingerprint=fingerprint) as (db, _):
+        if edit:
+            from . import dispatch, verification
+            verification.unchanged(db, row)
+            dispatch.require_idle(db, task_id)
+            verification.no_check(db, row["run_id"])
         return _result(state(db, task_id))
 
 

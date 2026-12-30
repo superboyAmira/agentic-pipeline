@@ -1,0 +1,270 @@
+"""Structured T3 evidence. Native identifiers are opaque, never URL components."""
+from contextlib import contextmanager, nullcontext
+import hashlib
+import json
+import sqlite3
+import sys
+
+from . import lifecycle as life, t3
+from .privacy import redact, unique_fields
+
+
+COLUMNS = {"taskId": "t3_task_id", "childThreadId": "thread_id",
+           "environmentId": "environment_id", "runId": "t3_run_id"}
+_HOST = {*COLUMNS, *t3.RUN_IDS, *t3.SETTLEMENT_FIELDS, "status", "clientRequestId", "changedFiles"}
+_ROUTE = {"providerInstanceId", "driverKind", "model", "options", "executedModel"}
+
+
+def read():
+    """Do not echo stdin, even when malformed. Ignore native output and briefs."""
+    raw = sys.stdin.read(2**20 + 1)
+    if len(raw) > 2**20:
+        raise ValueError("oversized T3 receipt")
+    return parse(raw)
+
+
+def parse(raw):
+    try:
+        return json.loads(raw, object_pairs_hook=unique_fields, parse_constant=lambda _: _invalid())
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("invalid or duplicate JSON receipt fields") from exc
+
+
+def _invalid():
+    raise ValueError("invalid T3 receipt")
+
+
+def project(raw):
+    """Accept a native result or {host, observed, metrics, summary}."""
+    if not isinstance(raw, dict):
+        _invalid()
+    host = raw.get("host", raw)
+    if not isinstance(host, dict) or ("host" in raw and raw.keys() - {"host", "observed", "metrics", "summary"}):
+        _invalid()
+    # Do not silently drop differently spelled binding or settlement evidence.
+    aliases = {k.lower() for k in _HOST | _ROUTE} | {
+        "threadid", "requestid", "childtaskid", "resultrunid", "provider", "actualmodel", "modelid"}
+    for key in host.keys() - _HOST - _ROUTE:
+        if (key.lower().replace("_", "").replace("-", "") in aliases
+                or "pending" in key.lower() or "timeout" in key.lower()):
+            _invalid()
+    direct = {k: host[k] for k in _ROUTE if k in host}
+    routes = [r for r in (raw.get("observed"), host.get("observed"), direct or None) if r is not None]
+    if any(r != routes[0] for r in routes):
+        raise ValueError("conflicting T3 routes")
+    observed = routes[0] if routes else None
+    if observed is not None and (not isinstance(observed, dict) or observed.keys() - _ROUTE):
+        _invalid()
+    return dict(host={k: host[k] for k in _HOST if k in host}, observed=observed,
+                metrics=raw.get("metrics"), summary=raw.get("summary"))
+
+
+def submit(registry, task_id, owner, generation, *, request_id, status, adopt=False, summary=None):
+    from .dispatch import record
+
+    fields = project(read())
+    if summary is not None:
+        if fields["summary"] is not None and fields["summary"] != summary:
+            raise ValueError("conflicting receipt summaries")
+        fields["summary"] = summary
+    return record(registry, task_id, owner, generation, request_id=request_id, status=status,
+                  adopt=adopt, structured=True, **fields)
+
+
+def digest(host, status, observed, summary, metrics, adopt):
+    # Only compare submitted evidence. Metering may arrive later or be offline.
+    fields = {k: host[k] for k in _HOST if k in host}
+    encoded = json.dumps([fields, status, observed, summary, metrics, adopt],
+                         sort_keys=True, allow_nan=False)
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def identities(job, host):
+    if not isinstance(host, dict) or host.get("clientRequestId", job["request_id"]) != job["request_id"]:
+        raise ValueError("invalid host request")
+    if any(key in host for key in t3.RUN_IDS):
+        runs = {life._label(host[key], key) for key in t3.RUN_IDS if host.get(key) is not None}
+        if len(runs) > 1:
+            raise ValueError("T3 run identity mismatch")
+        host = dict(host, runId=next(iter(runs), None))
+    result = {}
+    for key, column in COLUMNS.items():
+        value = host.get(key) if key == "taskId" else host.get(key, job[column])
+        if value is None and key != "taskId" and job[column] is None:
+            continue
+        life._label(value, key)
+        if job[column] and value != job[column]:
+            raise ValueError("T3 identity mismatch")
+        result[column] = value
+    return result
+
+
+def unique(registry, job, values):
+    def conflict(db):
+        own = db is registry.db
+        for column, value in values.items():
+            if column == "environment_id":
+                continue
+            if (db.execute(f"SELECT 1 FROM agents WHERE {column}=? AND id IS NOT ?",
+                           (value, job["id"] if own else None)).fetchone()
+                    or db.execute("""SELECT 1 FROM events WHERE kind='identity_repaired'
+                                     AND json_extract(details,?)=?""",
+                                  ("$.previous." + column, value)).fetchone()
+                    and (not own or job[column] != value)
+                    or (column == "thread_id" and db.execute(
+                        "SELECT 1 FROM sessions WHERE thread_id=?", (value,)).fetchone())):
+                return True
+        return False
+
+    if conflict(registry.db) or registry.peer_conflict(conflict):
+        raise ValueError("duplicate T3 identity")
+
+
+def bind(registry, job, values):
+    unique(registry, job, values)
+    for column, value in values.items():
+        registry.db.execute(f"UPDATE agents SET {column}=? WHERE id=?", (value, job["id"]))
+
+
+@contextmanager
+def host_snapshot(registry):
+    """Open the authorized host once, including all repairs in one takeover."""
+    from .guidance import _snapshot
+
+    path = t3.projection(registry)
+    if path is None:
+        raise ValueError("authorized local T3 projection unavailable")
+    try:
+        with _snapshot(path, private=False) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            yield db
+    except (sqlite3.Error, OSError) as exc:
+        raise ValueError("cannot verify local T3 projection") from exc
+
+
+def _native(registry, parent, request_id, environment, snapshot=None):
+    """Require a unique dispatch and both native nodes in one host snapshot."""
+    with host_snapshot(registry) if snapshot is None else nullcontext(snapshot) as db:
+        rows = db.execute("""
+            SELECT thread_id, json_extract(payload_json,'$.input.clientRequestId'),
+                   json_extract(payload_json,'$.output.taskId'),
+                   json_extract(payload_json,'$.output.childThreadId'),
+                   json_extract(payload_json,'$.output.childRunId'),
+                   json_extract(payload_json,'$.output.runId'),
+                   json_extract(payload_json,'$.output.latestTerminalRunId'),
+                   json_extract(payload_json,'$.output.clientRequestId'),
+                   json_extract(payload_json,'$.output.environmentId')
+            FROM orchestration_v2_projection_turn_items
+            WHERE type='dynamic_tool'
+              AND json_extract(payload_json,'$.toolName')='t3-code-direct.delegate_task'
+              AND json_extract(payload_json,'$.input.clientRequestId')=? LIMIT 2
+        """, (request_id,)).fetchall()
+        if len(rows) != 1 or rows[0][:2] != (parent, request_id):
+            raise ValueError("missing or ambiguous original T3 dispatch")
+        task, thread, run = (life._label(v, "projected identity") for v in rows[0][2:5])
+        if any(actual is not None and actual != expected for actual, expected in
+               zip(rows[0][5:], (run, run, request_id, environment))):
+            raise ValueError("conflicting projected T3 identities")
+        # Also reject reuse under a different request, even outside this session.
+        count = db.execute("""
+            SELECT count(*) FROM orchestration_v2_projection_turn_items
+            WHERE type='dynamic_tool'
+              AND json_extract(payload_json,'$.toolName')='t3-code-direct.delegate_task'
+              AND (json_extract(payload_json,'$.output.taskId')=?
+                OR json_extract(payload_json,'$.output.childThreadId')=?
+                OR json_extract(payload_json,'$.output.childRunId')=?
+                OR json_extract(payload_json,'$.output.runId')=?
+                OR json_extract(payload_json,'$.output.latestTerminalRunId')=?)
+        """, (task, thread, run, run, run)).fetchone()[0]
+        if count != 1:
+            raise ValueError("duplicate T3 dispatch identity")
+        nodes = "orchestration_v2_projection_nodes"
+        fields = {row[1] for row in db.execute(f"PRAGMA table_info({nodes})")}
+        status = "status" if "status" in fields else "NULL"
+        parents = db.execute(f"SELECT kind,thread_id,{status} FROM {nodes} WHERE node_id=? LIMIT 2",
+                             (task,)).fetchall()
+        children = db.execute(f"""SELECT thread_id,run_id,{status} FROM {nodes}
+            WHERE kind='root_turn' AND (thread_id=? OR run_id=?) LIMIT 2""", (thread, run)).fetchall()
+        if (len(parents) != 1 or parents[0][:2] != ("subagent", parent)
+                or len(children) != 1 or children[0][:2] != (thread, run)
+                or "status" in fields and any(row[2] != "completed" for row in parents + children)):
+            raise ValueError("ambiguous or unconfirmed T3 nodes")
+        return dict(t3_task_id=task, thread_id=thread, t3_run_id=run)
+
+
+def _proposal(registry, row, request_id, snapshot=None):
+    from .dispatch import _job
+
+    db = registry.db
+    job, details = _job(db, row["task_id"], request_id)
+    if (job["status"] != "running" or not job["t3_task_id"]
+            or details.get("receipt_v1", {}).get("structured")
+            or db.execute("""SELECT 1 FROM events WHERE task_id=? AND kind='identity_repaired'
+                             AND json_extract(details,'$.request_id')=?""", (row["task_id"], request_id)).fetchone()
+            or job["run_id"] != row["run_id"] or job["generation"] != row["generation"]
+            or details.get("launch", {}).get("clientRequestId") != request_id):
+        raise ValueError("expected a legacy live binding for this generation")
+    sessions = db.execute("""SELECT thread_id,environment_id,owner,generation FROM sessions
+                          WHERE task_id=? AND run_id=?""", (row["task_id"], row["run_id"])).fetchall()
+    events = db.execute("""SELECT run_id,generation,json_extract(details,'$.agent_id') FROM events
+                        WHERE task_id=? AND kind='dispatch_pending'
+                        AND json_extract(details,'$.request_id')=?""", (row["task_id"], request_id)).fetchall()
+    if (len(sessions) != 1 or sessions[0][2:] != (row["owner"], row["generation"])
+            or not sessions[0][0] or len(events) != 1
+            or tuple(events[0]) != (job["run_id"], job["generation"], job["id"])):
+        raise ValueError("missing original session or dispatch evidence")
+    parent, env = sessions[0][:2]
+    if job["environment_id"] is not None and job["environment_id"] != env:
+        raise ValueError("foreign T3 environment")
+    values = _native(registry, parent, request_id, env, snapshot)
+    previous = {k: job[k] for k in values}
+    if not any(v is not None and v != values[k] for k, v in previous.items()):
+        raise ValueError("no historical identity mismatch")
+    return job, dict(request_id=request_id, agent_id=job["id"], previous=previous, proposed=values,
+                     parent=parent, environment=env, original_generation=job["generation"])
+
+
+def inspect(registry, task_id, *, request_id):
+    row = life.state(registry.db, task_id)
+    job, audit = _proposal(registry, row, request_id)
+    unique(registry, job, audit["proposed"])
+    return audit
+
+
+def correct(registry, row, request_id, host, reason, snapshot=None):
+    """Called only inside a guarded transition or the atomic resume transaction."""
+    db = registry.db
+    if not db.in_transaction:
+        raise ValueError("repair requires a transaction")
+    t3.validate_status(host, "completed")
+    job, audit = _proposal(registry, row, request_id, snapshot)
+    t3.validate_access(host, json.loads(job["details"]))
+    blank = dict(job, t3_task_id=None, thread_id=None, t3_run_id=None)
+    values = identities(blank, host)
+    if (values.get("environment_id", audit["environment"]) != audit["environment"]
+            or {k: v for k, v in values.items() if k != "environment_id"} != audit["proposed"]
+            or host.get("clientRequestId", request_id) != request_id):
+        raise ValueError("settled T3 evidence does not match original dispatch")
+    audit.update(reason=life._text(reason), source="local_t3_projection", status="completed",
+                 settlement={k: host[k] for k in t3.SETTLEMENT_FIELDS if k in host})
+    if redact(audit) != audit:
+        raise ValueError("unsafe identity evidence")
+    bind(registry, job, values)
+    db.execute("""UPDATE agents SET details=json_set(json_remove(details,'$.receipt_v1'),
+                  '$.repaired_v1','completed'),updated_at=unixepoch() WHERE id=?""", (job["id"],))
+    from .verification import invalidate
+    invalidate(db, row["task_id"])
+    return audit
+
+
+def repair(registry, task_id, owner, generation, *, request_id, reason):
+    fields = project(read())
+    event = {}
+    with registry.allocation_lock(), life.guard(
+            registry, task_id, owner, generation, kind="identity_repaired", details=event) as (db, _):
+        job = db.execute("SELECT details FROM agents WHERE task_id=? AND request_id=?",
+                         (task_id, request_id)).fetchone()
+        if fields["observed"] is not None and job:
+            t3.validate_observed(json.loads(job[0])["launch"]["target"], fields["observed"])
+        event.update(correct(registry, life.state(db, task_id), request_id, fields["host"], reason))
+        return event

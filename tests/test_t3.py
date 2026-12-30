@@ -1,5 +1,6 @@
 """Synthetic host catalog, plan and turn fixtures. No T3 installation required."""
 from contextlib import closing
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -97,23 +98,55 @@ class Routing(unittest.TestCase):
                 t3.validate_observed(target, dict(target, model="other", executedModel=target["model"]))
 
     def test_explicit_access_and_read_only_contract(self):
-        for role in ("reviewer", "plan-reviewer", "independent-reviewer", "testing", "implementation"):
-            for auto in (False, True):
-                result = t3.launch(role, "id", capabilities(), auto=auto)
-                self.assertEqual(result["role"], "review")
-                self.assertEqual(result["interactionMode"], "plan")
-                self.assertEqual(result["runtimeMode"], "auto" if auto else "approval-required")
-            with self.assertRaises(ValueError):
-                t3.launch(role, "id", capabilities(), full_access=True)
-        for kwargs, runtime in (({"full_access": True}, "full-access"), ({"auto": True}, "auto"),
-                                ({}, "auto-accept-edits")):
-            self.assertEqual(t3.launch("writer", "id", capabilities(), **kwargs)["runtimeMode"], runtime)
-        for kwargs in ({"full_access": "false"}, {"full_access": True, "auto": True}):
-            with self.assertRaises(ValueError):
+        groups = {
+            "review": ("independent-reviewer", "external-reviewer", "external-review", "independent-review",
+                       "reviewer", "review", "plan-reviewer", "plan-review", "testing", "implementation",
+                       "quality", "documentation", "simplification", "smells"),
+            "research": ("support", "cheap", "bootstrap", "research"),
+            "implementation": ("writer", "executor", "implementer", "fixer", "docs", "parent", "planner"),
+        }
+        catalog = capabilities()
+        pins = [t3.launch(role, "id", catalog)["target"] for role in ("writer", "reviewer")]
+        for native, roles in groups.items():
+            interaction = "default" if native == "implementation" else "plan"
+            for role, target in product(roles, [None, *pins]):
+                with self.subTest(role=role, target=target):
+                    if role == "parent" and target is not None:
+                        with self.assertRaises(ValueError):
+                            t3.launch(role, "id", catalog, target=target)
+                        continue
+                    result = t3.launch(role, "id", catalog, target=target)
+                    self.assertEqual(result, t3.launch(role, "id", catalog, target=target, auto=True))
+                    self.assertEqual(result["runtimeMode"], "auto")
+                    self.assertEqual(result["role"], native)
+                    self.assertEqual(result["interactionMode"], interaction)
+                    if target is not None:
+                        self.assertEqual(result["target"], target)
+                    for flags in (dict(auto=False), dict(full_access=True), dict(auto=True, full_access=True)):
+                        with self.assertRaisesRegex(ValueError, "access"):
+                            t3.launch(role, "id", catalog, target=target, **flags)
+
+    def test_invalid_flags_and_identifiers(self):
+        for kwargs in (dict(full_access="false"), dict(full_access=0), dict(auto=1), dict(auto=None)):
+            with self.assertRaisesRegex(ValueError, "access"):
                 t3.launch("writer", "id", capabilities(), **kwargs)
         for role, request in (("unknown", "id"), ("writer", ""), ("writer", "id\n")):
             with self.assertRaises(ValueError):
                 t3.launch(role, request, capabilities())
+
+    def test_auto_must_be_available_when_advertised(self):
+        catalog = capabilities()
+        expected = t3.launch("reviewer", "id", catalog)
+        for provider in catalog["providers"]:
+            provider["runtimeModes"] = ["other", "auto"]
+        self.assertEqual(t3.launch("reviewer", "id", catalog), expected)
+        for provider in catalog["providers"]:
+            for modes in (None, [], ["other"], "auto", {"auto": True}, ["auto", None], ["auto", "auto"]):
+                with self.subTest(provider=provider["driverKind"], modes=modes):
+                    provider["runtimeModes"] = modes
+                    with self.assertRaisesRegex(ValueError, "auto runtime"):
+                        t3.launch("reviewer", "id", catalog, target=expected["target"])
+            provider["runtimeModes"] = ["auto"]
 
     def test_mismatch_or_ambiguous_catalog(self):
         for mutate in (
@@ -221,6 +254,24 @@ class Selection(Workspace):
 
 
 class Usage(Workspace):
+    def test_completed_turn_can_fill_gaps_but_cannot_replace_individual_counts(self):
+        row = dict(thread="child", turn="one", started=1, ended=2, model=None,
+                   inputTokens=90, outputTokens=2, cachedInputTokens=5)
+        unfinished = dict(row, ended=None, incomplete=True, inputTokens=None, outputTokens=None,
+                          cachedInputTokens=None)
+        initial = usage._merge([unfinished], "target", {})
+        for missing, changed in (("outputTokens", "inputTokens"), ("inputTokens", "outputTokens"),
+                                 ("outputTokens", "cachedInputTokens")):
+            with self.subTest(missing=missing, changed=changed):
+                partial = usage._merge([{**row, missing: None}], "target", initial)
+                self.assertEqual(partial[changed], row[changed])
+                complete = usage._merge([row], "target", partial)
+                self.assertEqual(complete[missing], row[missing])
+                conflict = usage._merge([{**row, changed: 0}], "target", partial)
+                self.assertTrue(conflict["conflict"])
+                self.assertIsNone(conflict[changed])
+                self.assertEqual(conflict["projection_v1"]["confirmed"], partial["projection_v1"]["confirmed"])
+
     def setUp(self):
         super().setUp()
         self.db = self.root / "state.sqlite"
@@ -290,3 +341,29 @@ class Usage(Workspace):
         events.append(dict(type="t3_usage", turns=rows))
         self.assertEqual(usage.parent_turns(events, database=self.db), rows)
         self.assertEqual(usage.parent_turns(events, database=self.root / "offline"), rows)
+
+    def test_cache_is_a_subset_and_invalid_counts_do_not_supply_coverage(self):
+        self.add("impossible", 1, 2, inputTokens=2, cachedInputTokens=3, outputTokens=0)
+        result = usage.summarize(usage.turns(self.db, "t"))
+        self.assertIsNone(result["cachedInputTokens"])
+        self.assertIsNone(result["inputTokens"])
+        self.assertEqual(result["covered"], 0)
+
+    def test_local_projection_does_not_follow_links_or_user_home_override(self):
+        from unittest.mock import Mock, patch
+        registry = Mock()
+        registry.projection_enabled.return_value = False
+        with patch("pwd.getpwuid") as account:
+            account.return_value.pw_dir = str(self.root)
+            self.assertIsNone(t3.projection(registry))
+            account.assert_not_called()
+            registry.projection_enabled.return_value = True
+            path = self.root / ".t3/userdata/statev2.sqlite"
+            path.parent.mkdir(parents=True)
+            self.db.write_bytes(b"untrusted")
+            path.symlink_to(self.db)
+            self.assertIsNone(t3.projection(registry))
+            path.unlink()
+            path.write_bytes(b"synthetic")
+            with patch.dict(os.environ, HOME=str(self.root / "foreign")):
+                self.assertEqual(t3.projection(registry), path)

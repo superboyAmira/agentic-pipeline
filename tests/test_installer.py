@@ -65,6 +65,8 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(set(archive.namelist()),
                              {"pipeline/" + p.name for p in (SOURCE / "pipeline").glob("*.py")})
         self.dist.rename(self.scratch / "unavailable")
+        self.assertTrue(json.loads(self.invoke(self.cli, "evals", "mutate"))["success"])
+        self.assertFalse(self.product.exists())
         self.assertTrue(json.loads(self.invoke(self.cli, "--profile", "WORK", "doctor"))["ok"])
         self.assertTrue((self.product / "WORK/registry/registry.sqlite3").is_file())
         self.assertEqual(json.loads(self.invoke(self.cli, "resume", "--search", "example")), [])
@@ -117,6 +119,28 @@ class InstallerTests(unittest.TestCase):
         self.install("check")
         self.assertEqual(marker.stat().st_ino, original)
         self.assertFalse(os.path.lexists(self.root / "previous"))
+
+    def test_uninstall_after_marker_or_release_before_activation(self):
+        self.root.mkdir(parents=True)
+        marker = self.root / ".owner"
+        marker.write_bytes(installer.MARKER)
+        self.install("uninstall")
+        self.assertFalse(self.root.exists())
+        self.install()
+        release = self.current.resolve()
+        for link in (self.cli, self.skill, self.current):
+            link.unlink()
+        self.cli.write_text("unrelated")
+        self.install("uninstall", error=True)
+        self.assertEqual(self.cli.read_text(), "unrelated")
+        self.assertEqual(marker.read_bytes(), installer.MARKER)
+        self.cli.unlink()
+        note = release / "skill/notes.md"
+        note.write_text("keep")
+        self.install("uninstall")
+        self.assertFalse(marker.exists())
+        self.assertEqual(note.read_text(), "keep")
+        self.assertEqual(set(self.root.rglob("*")), {release, release / "skill", note})
 
     def test_incomplete_install_requires_private_marker_and_absent_pointer(self):
         self.root.mkdir(parents=True)
@@ -290,3 +314,40 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(note.read_text(), "mine")
         self.assertFalse(os.path.lexists(self.cli))
         self.assertFalse(os.path.lexists(self.skill))
+
+    def test_legacy_profile_and_artifacts_survive_upgrade_and_pointer_rollback(self):
+        from contextlib import closing
+        from pipeline.artifacts import write_artifact
+        from pipeline.registry import Registry
+        self.install()
+        original = self.current.resolve()
+        with closing(Registry(self.product)) as registry:
+            registry.db.execute("""INSERT INTO tasks(id,title,status,details)
+                VALUES('AL-001','legacy','completed','{"budgets":{"max_tokens":7}}')""")
+            registry.event("AL-001", "legacy", {"note": "untouched"})
+            artifact = write_artifact(registry, "AL-001", "legacy-plan", "original")
+            path = registry.root / artifact["path"]
+        with (self.dist / "skill/roles.md").open("a") as file:
+            file.write("\nRelease revision.\n")
+        self.install("update")
+        updated = self.current.resolve()
+        self.assertNotEqual(original, updated)
+        with zipfile.ZipFile(updated / "pipeline.zip") as archive:
+            for name in ("budgets", "guidance", "receipts", "reviews", "operations", "routing"):
+                self.assertIn("pipeline/" + name + ".py", archive.namelist())
+        self.assertIn("--request-id", self.invoke(self.cli, "receipt", "--help"))
+        self.assertIn("--routes", self.invoke(self.cli, "new", "--help"))
+        self.assertIn("--repetitions", self.invoke(self.cli, "evals", "suite", "--help"))
+        self.assertEqual(json.loads(self.invoke(self.cli, "profiles"))["profiles"], ["personal"])
+        self.assertFalse(json.loads(self.invoke(self.cli, "providers", "--capabilities", "{}"))["parent"]["available"])
+        self.assertFalse(json.loads(self.invoke(self.cli, "metering", "status"))["enabled"])
+        self.assertEqual(json.loads(self.invoke(self.cli, "history", "AL-001"))[0]["details"], {"note": "untouched"})
+        self.assertEqual(json.loads(self.invoke(self.cli, "stats", "AL-001"))["tasks"][0]
+                         ["budget_balance"]["total"]["limit"], 7)
+        self.install("rollback")
+        self.assertEqual(self.current.resolve(), original)
+        self.assertEqual(path.read_text(), "original")
+        self.assertTrue(json.loads(self.invoke(self.cli, "doctor"))["ok"])
+        self.install("update")
+        self.assertEqual(self.current.resolve(), updated)
+        self.assertTrue(json.loads(self.invoke(self.cli, "doctor"))["ok"])

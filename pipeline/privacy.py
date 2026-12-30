@@ -17,7 +17,9 @@ _CHAT_TEXT = re.compile(
 )
 _METRICS = {
     "input_tokens", "output_tokens", "total_tokens", "cached_tokens", "max_tokens",
-    "inputTokens", "outputTokens", "cachedInputTokens",
+    "inputTokens", "outputTokens", "cachedInputTokens", "uncachedInputTokens", "totalTokens",
+    "max_input_tokens", "max_output_tokens", "max_uncached_input_tokens", "max_uncached_tokens",
+    "max_total_tokens", "uncached_input_tokens",
 }
 _PRIVATE = re.compile(
     r"-----BEGIN [^-\n]*PRIVATE KEY-----.*?(?:-----END [^-\n]*PRIVATE KEY-----|\Z)", re.S
@@ -33,6 +35,15 @@ _TOKEN = re.compile(
     r"AKIA|ASIA|AIza)[a-z0-9_-]{8,}|eyJ[\w-]+\.[\w-]+\.[\w-]+)"
 )
 _URL = re.compile(r"(://)[^/\s@]+@")
+
+
+def unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON field")
+        result[key] = value
+    return result
 
 
 def redact(value):

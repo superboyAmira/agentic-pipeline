@@ -3,9 +3,16 @@ import argparse
 import json
 from pathlib import Path
 
-from . import config, lifecycle as life, recovery, settings
+from . import config, lifecycle as life, receipts, recovery, reviews, settings
 from .artifacts import read_artifact, snapshot_changes, write_artifact
 from .privacy import redact, safe_json
+
+
+def _acceptance(raw):
+    value = receipts.parse(raw)
+    if not isinstance(value, dict):
+        raise ValueError("expected acceptance object")
+    return value
 
 
 def _config(registry, args):
@@ -97,7 +104,8 @@ def _register_resume(subparsers, discover):
         parser.add_argument("--search", default=None)
     options = {
         "owner": str, "generation": int, "thread_id": str, "environment_id": str, "ttl": int,
-        "stopped": json.loads, "jobs": json.loads, "checks": json.loads, "changes": json.loads,
+        "stopped": json.loads, "checks": json.loads, "changes": json.loads,
+        "jobs": lambda raw: receipts.read() if raw == "-" else receipts.parse(raw),
     }
     for key, convert in options.items():
         parser.add_argument("--" + key.replace("_", "-"), type=convert,
@@ -137,18 +145,24 @@ def register(subparsers, *, discover=None):
     session_keys = ("thread_id", "environment_id", "ttl")
     parser = command("new", _call(life.new, "path", "goal", "owner", "mode", "base", "dependent",
                                   "integration", "resources", "allowed_resources", "constraints",
-                                  "budgets", "restrictions", "plan", "items", *session_keys), task=False)
+                                  "budgets", "restrictions", "acceptance", "review_policy", "plan", "items",
+                                  "routes", "benchmark", *session_keys), task=False)
     parser.add_argument("path", type=Path)
     parser.add_argument("--goal", required=True)
     parser.add_argument("--mode", default="full")
+    parser.add_argument("--review-policy", choices=reviews.POLICIES, default="strict")
+    parser.add_argument("--routes", type=_acceptance, help="Task-specific approval, source and role presets")
+    parser.add_argument("--benchmark", action="store_true", help="Lock benchmark to the default routes")
     parser.add_argument("--base")
     parser.add_argument("--dependent", action="store_true")
     parser.add_argument("--integration")
     parser.add_argument("--resource", dest="resources", action="append", default=[])
     parser.add_argument("--allow-resource", dest="allowed_resources", action="append", default=[])
     parser.add_argument("--constraint", dest="constraints", action="append", default=[])
-    parser.add_argument("--budgets", type=json.loads)
+    parser.add_argument("--budgets", type=receipts.parse)
     parser.add_argument("--restrictions", type=json.loads)
+    parser.add_argument("--acceptance", type=_acceptance,
+                        help="Immutable JSON inventory and obligations by check step and optional item position")
     parser.add_argument("--plan")
     parser.add_argument("--item", dest="items", action="append", default=[])
     session(parser)
@@ -170,7 +184,8 @@ def register(subparsers, *, discover=None):
     parser.add_argument("--reason", required=True)
     parser.add_argument("--target", required=True)
     parser = command("checkpoint", _call(life.checkpoint, *identity, "note", "next_action",
-                                         "pre_compaction"))
+                                         "pre_compaction", "edit"))
+    parser.add_argument("--edit", action="store_true", help="Attest to an inspected new parent edit")
     parser.add_argument("--note", required=True)
     parser.add_argument("--next-action", required=True)
     parser.add_argument("--pre-compaction", action="store_true")

@@ -104,6 +104,19 @@ def _conflict(files, previous):
     return False
 
 
+def accepted_positions(items):
+    """Do not replay a partially recorded acceptance or guess between duplicate positions."""
+    positions, accepted = set(), set()
+    for item in items:
+        number = item["position"]
+        if (number in positions or (item["status"] == "accepted") != (item["accepted_at"] is not None)):
+            raise ValueError("inconsistent work item acceptance")
+        positions.add(number)
+        if item["status"] == "accepted":
+            accepted.add(number)
+    return accepted
+
+
 def select(root: Path, text: str, *, accepted=()) -> list[dict]:
     return select_sections(root, sections(text), accepted=accepted)
 

@@ -1,7 +1,7 @@
 import json
 from unittest.mock import patch
 
-from pipeline import checks, cli, dispatch, lifecycle as life, recovery, verification
+from pipeline import checks, cli, dispatch, lifecycle as life, recovery, settings, verification, workspace
 from pipeline.artifacts import read_artifact
 from tests.test_dispatch import PipelineFixture
 from tests.test_t3 import task
@@ -17,6 +17,43 @@ class VerificationTests(PipelineFixture):
 
     def green(self):
         return verification.require_green(self.registry, verification.snapshot(self.registry, self.task))
+
+    def test_verify_reinspects_three_times_and_saves_full_metadata_only_after_checks(self):
+        remote = "https://example.org/repo"
+        self.git("config", "remote.origin.url", remote)
+        self.file.write_text("changed\n")
+        with (patch.object(workspace, "_git", wraps=workspace._git) as git,
+              patch.object(workspace, "_fingerprint", wraps=workspace._fingerprint) as fingerprint):
+            self.assertTrue(self.verify()["green"])
+        self.assertEqual(fingerprint.call_count, 3)
+        self.assertLessEqual(git.call_count, 11)
+        recorded = life.state(self.db, self.task)["workspace"]
+        self.assertEqual(recorded["remote"], remote)
+        self.assertTrue(recorded["dirty"])
+        self.assertEqual(recorded, workspace.inspect_workspace(self.root))
+
+    def test_settings_and_snapshot_recheck_bound_branch(self):
+        with patch.object(workspace, "_git", wraps=workspace._git) as git:
+            config = settings.effective_config(self.registry, self.task)
+            proof = verification.snapshot(self.registry, self.task)
+        self.assertEqual(proof["config"], config["digest"])
+        self.assertLessEqual(git.call_count, 6)
+        self.git("switch", "-q", "-c", "other")
+        for inspect in (settings.effective_config, verification.snapshot):
+            with self.subTest(inspect=inspect), self.assertRaisesRegex(ValueError, "identity"):
+                inspect(self.registry, self.task)
+
+    def test_runner_evidence_must_be_present_and_consistent_at_parent_gate(self):
+        config = dict(steps=[dict(name="test", cmd="python3 -m unittest -v")])
+        row = dict(name="test", status="pass", exit_code=0)
+        result = dict(status="pass", green=True, partial=False, failed=[], not_run=[], steps=[row])
+        self.assertEqual(verification._verdict(result, "full", config), "fail")
+        stream = checks.Inventory(["unittest"])
+        stream.feed(b"test_a (a.T.test_a) ... ok\nRan 1 test in 0.01s\nOK\n")
+        row["inventory"] = stream.finish()
+        self.assertEqual(verification._verdict(result, "full", config), "pass")
+        row["inventory"]["executed"] = 0
+        self.assertEqual(verification._verdict(result, "full", config), "fail")
 
     def test_only_full_latest_parent_run_counts(self):
         self.verify()
@@ -98,6 +135,23 @@ class VerificationTests(PipelineFixture):
             self.end("4")
         self.assertEqual(self.db.execute("SELECT fingerprint FROM workspaces").fetchone()[0], recorded)
         self.assertEqual(dispatch.active(self.db, self.task)["name"], "4")
+
+    def test_ignored_external_instructions_changed_after_snapshot_block_acceptance(self):
+        (self.root / ".git/info/exclude").write_text("AGENTS.md\n")
+        self.begin("4")
+        job = self.reserve()
+        self.report(job)
+        self.verify()
+        original = dispatch.ready
+
+        def edit_after_selection(*args):
+            result = original(*args)
+            (self.root / "AGENTS.md").write_text("Additional verification instructions")
+            return result
+
+        with patch.object(dispatch, "ready", edit_after_selection), self.assertRaisesRegex(ValueError, "fresh full"):
+            self.invoke(verification.accept, item_id=job["item_id"], reason="checked")
+        self.assertIsNone(self.db.execute("SELECT accepted_at FROM work_items").fetchone()[0])
 
     def test_mandatory_check_cannot_be_replaced_before_or_after_first_pass(self):
         original = self.rules.read_text()

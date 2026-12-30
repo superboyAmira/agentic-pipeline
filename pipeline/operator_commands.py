@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 
-from . import analytics, dashboard, evals, legacy
+from . import analytics, dashboard, evals, guidance, legacy, receipts, routing, t3
 from .task_commands import _call
 
 
@@ -25,6 +25,20 @@ def _imports(registry, args):
     return legacy.imports(registry, None if args.operation == "list" else args.operation)
 
 
+def _context(raw):
+    try:
+        return receipts.parse(raw)
+    except ValueError:
+        return None  # Untrusted context is equivalent to no measurement.
+
+
+def _metering(registry, args):
+    if args.consent != "status":
+        return registry.projection_consent(args.consent == "enable")
+    return dict(profile=registry.profile, enabled=registry.projection_enabled(),
+                available=t3.projection(registry) is not None)
+
+
 def register(subparsers):
     def command(name, handler, *, readonly=True, parent=subparsers):
         parser = parent.add_parser(name)
@@ -37,6 +51,18 @@ def register(subparsers):
     def metrics(parser):
         parser.add_argument("--database", type=Path, help="Explicit read-only T3 SQLite projection")
 
+    command("profiles", None)
+    parser = command("providers", lambda _, args: routing.diagnostics(args.capabilities))
+    parser.add_argument("--capabilities", required=True,
+                        type=lambda raw: receipts.read() if raw == "-" else receipts.parse(raw))
+    parser = command("next", _call(guidance.next_action, "task_id", "view", "context", "window"))
+    parser.add_argument("task_id")
+    parser.add_argument("--view", choices=guidance.VIEWS, default="normal")
+    parser.add_argument("--window", type=int, help="Current parent context window size")
+    parser.add_argument("--context", type=_context,
+                        help="Ephemeral JSON with source=t3, consent=true, session, model, window, used and at")
+    parser = command("metering", _metering, readonly=False)
+    parser.add_argument("consent", choices=("enable", "disable", "status"))
     parser = command("tasks", _call(analytics.tasks, "search", "include_completed"))
     search(parser)
     parser.add_argument("--all", action="store_true", dest="include_completed",
@@ -64,6 +90,8 @@ def register(subparsers):
     parser.add_argument("import_id", nargs="?")
 
     group = subparsers.add_parser("evals", aliases=["eval"]).add_subparsers(dest="action", required=True)
+    parser = command("mutate", lambda _, args: evals.mutate(args.suite), parent=group)
+    parser.add_argument("--suite", choices=tuple(evals.mutations.SUITES), default="regression")
     parser = command("record", _call(evals.record, "path", "name", "base", "plan", "acceptance"),
                      parent=group, readonly=False)
     parser.add_argument("name")
@@ -78,6 +106,18 @@ def register(subparsers):
     parser.add_argument("--label", required=True)
     parser.add_argument("--candidate", help="Optional committed descendant of the recorded base")
     parser.add_argument("--timeout", type=int, default=900)
+    parser = command("suite", _call(evals.suite, "label", "names", "repetitions", "order",
+                                      "candidate", "timeout"), parent=group, readonly=False)
+    parser.add_argument("--label", required=True)
+    parser.add_argument("--case", dest="names", action="append", default=[])
+    parser.add_argument("--repetitions", type=int, default=1)
+    parser.add_argument("--order", choices=("listed", "reverse"), default="listed")
+    parser.add_argument("--candidate")
+    parser.add_argument("--timeout", type=int, default=900)
+    command("unresolved", _call(evals.unresolved), parent=group)
+    parser = command("recover", _call(evals.recover, "run_id", "stopped"), parent=group, readonly=False)
+    parser.add_argument("run_id")
+    parser.add_argument("--stopped", type=receipts.parse, required=True)
     command("report", _call(evals.report, "label"), parent=group).add_argument("--label")
     parser = command("compare", _call(evals.compare, "left", "right"), parent=group)
     parser.add_argument("left")

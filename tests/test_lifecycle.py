@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from pipeline import cli, lifecycle as life, recovery, task_commands
+from pipeline import cli, lifecycle as life, recovery, task_commands, workspace
 from pipeline.registry import Registry
 
 
@@ -123,6 +123,20 @@ class LifecycleTest(Fixture):
         self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone()[0], events)
         args.profile = "WORK"
         self.assertEqual(cli.execute(args)["goal"], "private")
+
+    def test_adaptive_policy_is_task_bound_and_fences_legacy_clients(self):
+        self.new("--review-policy", "extended")
+        db = self.registry.db
+        row = life.state(db, self.task)
+        expected = dict(level="extended", version=1, mode="full")
+        self.assertEqual(life.requirements(self.registry, self.task)["review_policy"], expected)
+        self.assertIn("protocol:reviews-v1", life._resources(row["details"]["proposal"]))
+        self.call("pause", *self.flags, "--reason", "switch")
+        recovery.resume(self.registry, self.task, "two", 1)
+        self.assertEqual(life.requirements(self.registry, self.task)["review_policy"], expected)
+        db.execute("UPDATE tasks SET details=json_remove(details,'$.review_policy')")
+        with self.assertRaisesRegex(ValueError, "requirements"):
+            life.requirements(self.registry, self.task)
 
     def test_requirements_reject_tampering_and_ambiguous_creation(self):
         self.new()
@@ -237,6 +251,45 @@ class LifecycleTest(Fixture):
                 self.new("--restrictions", json.dumps(restrictions))
         for table in ("tasks", "workspaces", "leases"):
             self.assertIsNone(self.registry.db.execute(f"SELECT 1 FROM {table}").fetchone())
+
+    def test_bound_proof_matches_full_inspection_and_rereads_hidden_content(self):
+        self.new()
+        row = life.state(self.registry.db, self.task)
+        self.file.write_text("next\n")
+        self.git("add", "source")
+        self.git("update-index", "--skip-worktree", "source")
+        (self.root / "untracked").write_text("extra")
+        full = life.inspect_bound(row)
+        with patch.object(workspace, "_git", wraps=workspace._git) as git:
+            proof = life.bound_proof(row)
+        self.assertEqual(proof, {k: v for k, v in full.items() if k not in ("dirty", "remote")})
+        self.assertLessEqual(git.call_count, 3)
+
+        meta = self.file.stat()
+        self.file.write_text("edit\n")
+        os.utime(self.file, ns=(meta.st_atime_ns, meta.st_mtime_ns))
+        with self.assertRaisesRegex(ValueError, "fingerprint"):
+            with life.guard(self.registry, *self.identity, expected_fingerprint=proof["fingerprint"]):
+                self.fail("hidden edit reached transition")
+        self.assertEqual(life.state(self.registry.db, self.task), row)
+
+    def test_guard_detects_linked_admin_replaced_during_fingerprint(self):
+        linked = self.linked()
+        life.new(self.registry, linked, "ship", "one")
+        row = life.state(self.registry.db, self.task)
+        admin = self.root / ".git/worktrees/linked"
+        fingerprint = workspace._fingerprint
+
+        def replace_admin(*args):
+            result = fingerprint(*args)
+            admin.rename(self.home / "old-admin")
+            admin.mkdir()
+            return result
+
+        with patch.object(workspace, "_fingerprint", replace_admin):
+            with self.assertRaisesRegex(ValueError, "identity changed during inspection"):
+                life.heartbeat(self.registry, *self.identity)
+        self.assertEqual(life.state(self.registry.db, self.task), row)
 
     def test_guard_rejects_changed_fingerprint_before_capture(self):
         self.new()
@@ -557,3 +610,46 @@ class LifecycleTest(Fixture):
                   '{"steps":[{"name":"required","cmd":"true"}]}')
         with self.assertRaisesRegex(ValueError, "cannot override"):
             self.call("config", self.task)
+
+    def test_budget_dimensions_preserve_aliases_and_require_agreement(self):
+        for limits in (dict(max_total_tokens=3, max_tokens=4), dict(max_input_tokens=True),
+                       dict(max_output_tokens=-1), dict(max_uncached_tokens=2, max_uncached_input_tokens=1)):
+            with self.assertRaises(ValueError):
+                self.new("--budgets", json.dumps(limits))
+        limits = dict(max_total_tokens=9, max_tokens=9, max_input_tokens=5, max_output_tokens=4,
+                      max_uncached_input_tokens=3, max_uncached_tokens=3)
+        self.new("--budgets", json.dumps(limits))
+        self.assertEqual(life.requirements(self.registry, self.task)["budgets"], limits)
+        self.assertEqual(life.budget_limits(limits)["max_uncached_input_tokens"], 3)
+
+    def test_project_inventory_uses_upgrade_fence_even_without_task_options(self):
+        rules = self.root / ".llm/verify.json"
+        rules.parent.mkdir()
+        step = dict(name="test", cmd="python3 -m unittest -v", inventory=dict(tests=["suite.T.test_a"]))
+        rules.write_text(json.dumps(dict(steps=[step])))
+        self.git("add", ".llm")
+        self.git("commit", "-qm", "Pin inventory")
+        self.new()
+        for owner in ("one", "two"):
+            row = life.state(self.registry.db, self.task)
+            life._reservations(self.registry.db, row)
+            self.assertIn("protocol:acceptance-v1", life._resources(row["details"]["proposal"]))
+            if owner == "one":
+                self.call("pause", *self.flags, "--reason", "upgrade")
+                recovery.resume(self.registry, self.task, "two", 1)
+
+    def test_pre_upgrade_reservation_check_fails_closed_for_active_quotas(self):
+        self.new("--budgets", '{"max_tokens":25}')
+        db = self.registry.db
+        for generation in (1, 2):
+            row = life.state(db, self.task)
+            self.assertEqual(row["generation"], generation)
+            life._reservations(db, row)
+            legacy = ["workspace"] + ["shared:" + key for key in row["details"]["proposal"]["resources"]]
+            leases = [x[0] for x in db.execute("SELECT resource FROM leases")]
+            self.assertNotEqual(sorted(leases), sorted(legacy))
+            if generation == 1:
+                self.call("pause", *self.flags, "--reason", "new owner")
+                recovery.resume(self.registry, self.task, "two", 1)
+        life.abandon(self.registry, self.task, "two", 2, reason="finished", confirm_stopped=True)
+        self.assertFalse(db.execute("SELECT 1 FROM leases").fetchone())

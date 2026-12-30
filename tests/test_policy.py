@@ -578,6 +578,102 @@ class VerificationInputs(unittest.TestCase):
         self.verify.parent.mkdir(exist_ok=True)
         self.verify.write_text(json.dumps({"steps": [self.test], **settings}))
 
+    def test_exec_alias_and_path_overrides_fail_closed(self):
+        for cmd in ("exec -a label ./verify.sh", "exec -cla label ./verify.sh", "exec -a label rm source",
+                    "bash -c 'exec -a label ./verify.sh'", "PATH=./tools verify", "env PATH=. python3 -c pass",
+                    "bash -c 'export PATH=./tools; verify'", "env -C . PATH=.:/bin verify",
+                    "PATH+=:./tools verify"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(policy.check_command(cmd))
+                self.write_repo(steps=[dict(self.test, cmd=cmd)])
+                with self.assertRaises(ValueError):
+                    config.verification_requirements(self.root)
+        self.assertTrue(policy.check_command("exec -- rm source"))
+        self.assertFalse(policy.check_command("exec -- git diff --check"))
+
+    def test_verification_operands_cannot_exchange_symlink_targets(self):
+        for name in ("bad", "good"):
+            (self.root / name).mkdir()
+            (self.root / name / "check.py").write_text("raise SystemExit(1)\n" if name == "bad" else "pass\n")
+        for suffix, operand in (("/check.py", ".py"), ("", "/check.py")):
+            for order in (("bad", "good"), ("good", "bad")):
+                for name, target in zip(("gate", "smoke"), order):
+                    link = self.root / (name + (".py" if suffix else ""))
+                    link.unlink(missing_ok=True)
+                    link.symlink_to(target + suffix)
+                steps = [dict(name=name, cmd=f"python3 {name}{operand}" + (" --help" if name == "smoke" else ""))
+                         for name in ("gate", "smoke")]
+                with self.subTest(operand=operand, order=order):
+                    self.write_repo(steps=steps)
+                    with self.assertRaisesRegex(ValueError, "symlink"):
+                        config.verification_requirements(self.root)
+                    self.write_repo()
+                    for layer in ("restrictions", "local"):
+                        with self.assertRaisesRegex(ValueError, "symlink"):
+                            config.resolve_config(self.root, **{layer: dict(steps=steps)})
+
+    def test_absolute_project_executables_cannot_escape_global_pins(self):
+        self.write_repo()
+        script = self.root / "verify.sh"
+        script.write_text("#!/bin/sh\nexit 1\n")
+        script.chmod(0o700)
+        alias = self.home / "alias"
+        alias.symlink_to(script)
+        (self.root / "env").symlink_to("/usr/bin/env")
+        (self.root / "python3").symlink_to(script)
+        for cmd in (str(script), str(alias), f"/usr/bin/env {script}", f"{self.root}/env true",
+                    f"command {self.root}/python3 -m unittest", f"{self.root}/../repo/verify.sh"):
+            with self.subTest(cmd=cmd), self.assertRaisesRegex(ValueError, "absolute project executable"):
+                config.resolve_config(self.root, global_config=dict(steps=[dict(name="extra", cmd=cmd)]))
+        for cmd in ("/usr/bin/env true", "/bin/sh -c 'true'", "./verify.sh"):
+            with self.subTest(cmd=cmd):
+                config.resolve_config(self.root, global_config=dict(steps=[dict(name="extra", cmd=cmd)]))
+
+    def test_local_tool_aliases_and_dynamic_executable_words_are_not_external(self):
+        self.write_repo()
+        for name in ("env", "bash", "python3", "verify.sh", "time", "node", "find", "uv"):
+            path = self.root / name
+            path.write_text("#!/bin/sh\nexit 1\n")
+            path.chmod(0o700)
+        glob = f"{self.home}/r[e]po"
+        for cmd in ("./env true", "./bash -c true", "./python3 -c pass", "env ./time true",
+                    "sh -c './node -e true'", "./find .", "./uv run true", "env -C . ./env true",
+                    f"{glob}/verify.sh", f"{glob}/env true", f"env {glob}/python3 -c pass",
+                    f"command {self.home}/repo/verify.?h", "env ./b*sh -c true"):
+            with self.subTest(cmd=cmd), self.assertRaisesRegex(ValueError, "verification executable"):
+                config.resolve_config(self.root, global_config=dict(steps=[dict(name="extra", cmd=cmd)]))
+        for cmd in (f"/usr/bin/env X={glob} true", f"time -f '{glob}' true",
+                    f"echo {glob}/verify.sh", "env -C . ./verify.sh", "[ -e verify.sh ]"):
+            with self.subTest(cmd=cmd):
+                config.resolve_config(self.root, global_config=dict(steps=[dict(name="extra", cmd=cmd)]))
+
+    def test_stronger_inventory_preserves_original_acceptance_command(self):
+        self.write_repo()
+        baseline = config.verification_requirements(self.root)
+        stronger = dict(self.test, inventory=dict(tests=["case.T.test_a"]))
+        self.write_repo(steps=[stronger, dict(name="extra", cmd="true")])
+        resolved = config.resolve_config(self.root, baseline=baseline, acceptance_names={"test", "extra"})
+        self.assertEqual(resolved["acceptance_steps"], ["test"])
+        self.assertIn(stronger, resolved["steps"])
+
+    def test_inventory_is_pinned_with_each_repository_step(self):
+        spec = dict(tests=["suite.T.test_access"], subtests=["suite.T.test_access (role=1)"])
+        self.write_repo(steps=[dict(self.test, inventory=spec)])
+        baseline = config.verification_requirements(self.root)
+        config.resolve_config(self.root, baseline=baseline)
+        with self.assertRaisesRegex(ValueError, "cannot override"):
+            config.resolve_config(self.root, local=dict(steps=[self.test]))
+        for weaker in (dict(self.test), dict(self.test, inventory=dict(tests=spec["tests"])),
+                       dict(self.test, inventory=dict(spec, allow_skips=True))):
+            self.write_repo(steps=[weaker])
+            with self.assertRaisesRegex(ValueError, "mandatory repository"):
+                config.resolve_config(self.root, baseline=baseline)
+        for bad in ({}, {"tests": "x"}, {"tests": [""]}, {"tests": ["a", "a"]},
+                    dict(spec, allow_skips=1), dict(spec, command="true")):
+            self.write_repo(steps=[dict(self.test, inventory=bad)])
+            with self.assertRaises(ValueError):
+                config.resolve_config(self.root)
+
     def test_ordered_layers_preserve_mandatory_steps_and_paths(self):
         self.write_repo(timeout_s=400, instructions=["Follow repository CI"],
                         local_checks=[self.local_check])

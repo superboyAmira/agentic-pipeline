@@ -4,9 +4,9 @@ import json
 from pathlib import Path
 import time
 
-from . import evals, lifecycle, recovery, t3, usage
+from . import budgets, evals, lifecycle, operations, recovery, t3, usage
 from .artifacts import read_artifact
-from .privacy import redact
+from .privacy import REDACTED, redact
 
 _TERMINAL = ("completed", "abandoned")
 
@@ -103,26 +103,30 @@ def cleanup(registry):
     return dict(dry_run=True, worktrees=trees,
                 artifacts=_rows(db, "SELECT task_id,kind,count(*) files,sum(size) bytes FROM artifacts GROUP BY task_id,kind"),
                 quarantine=db.execute("SELECT count(*) FROM imports").fetchone()[0],
-                incomplete_evals=_rows(db, "SELECT id,name FROM evals WHERE status='running'"))
+                incomplete_evals=[dict(id=r["id"], name=r["name"]) for r in evals.unresolved(registry)])
 
 
 def recover(registry, search=None):
     rows = tasks(registry, search, include_completed=False)
     for row in rows:
-        if row["stalled"]:
-            action = "confirm_owner_stopped"
-        elif row["expires_at"] is None:
-            action = "inspect_reservation"
-        elif row["outstanding"]:
-            action = "reconcile_jobs"
-        elif row["status"] in ("paused", "handoff"):
-            action = "resume"
-        elif row["status"] == "awaiting_bind":
-            action = "verify_and_bind_worktree"
-        else:
-            action = "inspect"
-        row["next_action"] = action
+        row["next_action"] = _action(row)
     return rows
+
+
+def _action(row):
+    if row["status"] in _TERMINAL:
+        return None
+    if row["stalled"]:
+        return "confirm_owner_stopped"
+    if row["expires_at"] is None:
+        return "inspect_reservation"
+    if row["outstanding"]:
+        return "reconcile_jobs"
+    if row["status"] in ("paused", "handoff"):
+        return "resume"
+    if row["status"] == "awaiting_bind":
+        return "verify_and_bind_worktree"
+    return "inspect"
 
 
 def status(registry, task_id):
@@ -156,12 +160,12 @@ def changes(registry, task_id):
 
 def _total(rows, key):
     values = [r.get(key) for r in rows]
-    return sum(values) if values and None not in values else None
+    return sum(values) if values and all(isinstance(v, (int, float)) and v >= 0 for v in values) else None
 
 
 def _usage(rows):
     keys = ("input_tokens", "output_tokens", "cached_tokens", "cost", "duration_s")
-    covered = sum(r.get("input_tokens") is not None and r.get("output_tokens") is not None for r in rows)
+    covered = sum(all(type(r.get(k)) is int and r[k] >= 0 for k in keys[:2]) for r in rows)
     totals = {k: _total(rows, k) for k in keys}
     return dict(**totals, measured=covered, expected=len(rows),
                 total_tokens=(totals["input_tokens"] + totals["output_tokens"]
@@ -173,13 +177,47 @@ def _usage(rows):
 def _effort(route):
     try:
         options = t3._options(route.get("options"))
-    except ValueError:
+    except (AttributeError, ValueError):
         return None
     effort = options.get("reasoningEffort", options.get("variant"))
     return effort if isinstance(effort, str) else None
 
 
+def _coverage(row, metrics):
+    projection = metrics.get("projection_v1", {})
+    if not isinstance(projection, dict):
+        projection = {}
+    for key in ("input_tokens", "output_tokens", "cached_tokens"):
+        if type(row[key]) is not int or row[key] < 0:
+            row[key] = None
+    inputs, outputs, cached = (row[k] for k in ("input_tokens", "output_tokens", "cached_tokens"))
+    if metrics.get("conflict"):
+        row.update(input_tokens=None, output_tokens=None, cached_tokens=None)
+        inputs = outputs = cached = None
+    row["uncached_input_tokens"] = (inputs - cached if inputs is not None and cached is not None
+                                    and 0 <= cached <= inputs else None)
+    status = metrics.get("usageCoverage", _usage([row])["coverage"])
+    if row.get("advisory"):
+        status = "advisory"
+    row["usage_coverage"] = dict(status=status,
+                                 turns=projection.get("turns"), covered=projection.get("covered"))
+    row["usage_model_coverage"] = metrics.get("usageModelCoverage", "unknown")
+
+
+def _apply(row, metrics):
+    for key, field in (("input_tokens", "inputTokens"), ("output_tokens", "outputTokens"),
+                       ("cached_tokens", "cachedInputTokens")):
+        if field in metrics:
+            row[key] = metrics[field]
+    row["usage_models"] = metrics.get("usageModels", [])
+
+
 def agents(registry, task_id=None, database: Path | None = None):
+    source = usage.observations(registry, task_id, database=database)
+    return _agents(registry, task_id, source, database is not None)
+
+
+def _agents(registry, task_id, source, advisory):
     db = registry.db
     if task_id is not None:
         _task(db, task_id)
@@ -198,7 +236,9 @@ def agents(registry, task_id=None, database: Path | None = None):
         observed = details.get("observed") or details.get("running_route") or {}
         if not isinstance(observed, dict):
             observed = {}
-        launch = details.get("launch") or {}
+        launch = details.get("launch")
+        if not isinstance(launch, dict):
+            launch = {}
         accepted = None
         if row["work_item_id"]:
             if row["accepted_at"] is not None:
@@ -216,25 +256,42 @@ def agents(registry, task_id=None, database: Path | None = None):
         saved = measurements[row["id"]]
         for key in ("input_tokens", "output_tokens", "cached_tokens", "cost", "duration_s"):
             row[key] = _total(saved, key)
-        metrics = details.get("metrics") or {}
+        metrics = details.get("metrics")
+        if not isinstance(metrics, dict):
+            metrics = {}
         row["usage_models"] = metrics.get("usageModels", [])
-        if database is not None:
-            live = usage.child(dict(childThreadId=row["thread_id"], taskId=row["t3_task_id"]), database=database)
+        row.update(reservation=details.get("reservation_v1"), progress=details.get("progress"))
+        if source and not advisory and row["status"] in ("completed", "failed", "cancelled", "stopped"):
+            metrics = usage.measure_child(dict(row, model=row["requested_model"]), source, metrics)
+            _apply(row, metrics)
+        if advisory:
+            # Explicit reports retain the legacy advisory overlay. Never use it for quotas.
+            row["advisory"] = True
+            live = usage.child(dict(childThreadId=row["thread_id"], taskId=row["t3_task_id"]), database=source)
             for key, field in (("input_tokens", "inputTokens"), ("output_tokens", "outputTokens"),
                                ("cached_tokens", "cachedInputTokens")):
                 if row[key] is None:
                     row[key] = live[field]
             row["usage_models"] = sorted(set(row["usage_models"] + live["usageModels"]))
+        _coverage(row, metrics)
     return redact(rows)
 
 
-def _parent(db, run, database):
+def _parent(db, run, database, automatic=None):
     saved = _rows(db, """SELECT *,json_extract(details,'$.cachedInputTokens') cached_tokens FROM usage
                         WHERE agent_id IS NULL AND run_id=?""", run["id"])
     result = {key: _total(saved, key) for key in ("input_tokens", "output_tokens", "cached_tokens",
                                                   "cost", "duration_s")}
     result.update(run_id=run["id"], thread_id=run["thread_id"], usage_models=[])
-    if database is not None and run["thread_id"] and run["started_at"] is not None:
+    metrics = json.loads(saved[0]["details"]) if len(saved) == 1 else {}
+    if not saved or len(saved) == 1 and saved[0]["source"] == "t3.parent.v1":
+        if automatic:
+            metrics = usage.measure_parent(db, run, automatic, metrics)
+        _apply(result, metrics)
+    if (database is not None and run["thread_id"] and run["started_at"] is not None
+            and usage.unique_parent(db, run["id"], run["thread_id"], run["started_at"],
+                                    run["finished_at"] if run["finished_at"] is not None else time.time())):
+        result["advisory"] = True
         events = [dict(type="mark", ts=run["started_at"], thread=run["thread_id"],
                        step="run", run_id=run["id"])]
         if run["finished_at"] is not None:
@@ -247,17 +304,19 @@ def _parent(db, run, database):
                                ("cached_tokens", "cachedInputTokens")):
                 if result[key] is None:
                     result[key] = totals[field]
-            result["usage_models"] = sorted({t["model"] for t in turns if t["model"]})
+        result["usage_models"] = sorted(usage._models(t for t in turns if t["step"]))
+    _coverage(result, metrics)
     return redact(result)
 
 
 def _timing(task, runs, now):
     """Active is time in a bound running session. Wait includes pauses and pending worktrees."""
     end = runs[-1]["finished_at"] if runs and task["status"] in _TERMINAL else now
-    elapsed = None if end is None else max(0, end - task["created_at"])
+    elapsed = (end - task["created_at"] if operations.valid_window(task["created_at"], end) else None)
     # For interrupted runs finished_at records takeover, not when the owner stopped.
     if (not runs or elapsed is None or task["stalled"]
-            or any(r["started_at"] is None or r["status"] == "interrupted" for r in runs)):
+            or any(not operations.valid_window(r["started_at"], end if r["finished_at"] is None else r["finished_at"])
+                   or r["status"] == "interrupted" for r in runs)):
         return dict(elapsed_s=elapsed, active_s=None, wait_s=None)
     active = 0
     previous = task["created_at"]
@@ -276,7 +335,7 @@ def _groups(rows, key):
     grouped = defaultdict(list)
     for row in rows:
         value = row[key]
-        grouped[value if isinstance(value, str) else "unknown"].append(row)
+        grouped[value if isinstance(value, str) and value != REDACTED else "unknown"].append(row)
     return {name: dict(attempts=len(group), completed=sum(r["status"] == "completed" for r in group),
                        accepted=sum(r["accepted"] is True for r in group),
                        acceptance_known=sum(r["accepted"] is not None for r in group),
@@ -289,7 +348,7 @@ def _outcomes(db, task):
     for scope, outcome, count in db.execute("""SELECT name,status,count(*) FROM verifications
                                             WHERE task_id=? GROUP BY name,status""", (key,)):
         checks[scope or "unknown"][outcome or "unknown"] = count
-    # Every transition creates a checkpoint row. Count only explicit checkpoints,
+    # Legacy registries checkpointed every transition. Count only explicit checkpoints,
     # including preparation for compaction, which does not confirm a host reset.
     checkpoints, pre = db.execute("""SELECT count(*),count(*) FILTER (WHERE status='pre_compaction')
         FROM checkpoints WHERE task_id=? AND status IN ('checkpoint','pre_compaction')""", (key,)).fetchone()
@@ -297,10 +356,12 @@ def _outcomes(db, task):
     green = db.execute("""SELECT min(created_at) FROM events WHERE task_id=? AND kind='check_finished'
                        AND json_extract(details,'$.name')='full' AND json_extract(details,'$.status')='pass'""",
                        (key,)).fetchone()[0]
-    latency = None if green is None or green < task["created_at"] else green - task["created_at"]
+    latency = (green - task["created_at"] if operations.valid_window(task["created_at"], green)
+               and task["elapsed_s"] is not None and green-task["created_at"] <= task["elapsed_s"] else None)
     first_pass = None
     if task["status"] == "completed":
-        if (task["rework"] or any(task["counters"].get(k) for k in ("task_retries", "verify_repairs"))
+        if (task["rework"] or any((r["attempt"] or 0) > 1 for r in task["agents"])
+                or any(task["counters"].get(k) for k in ("task_retries", "verify_repairs"))
                 or any(c["fail"] or c["interrupted"] for c in checks.values())
                 or any(a["status"] in ("failed", "cancelled", "stopped") for a in task["agents"])):
             first_pass = False
@@ -324,7 +385,12 @@ def _aggregate(tasks, children, parents):
         counters.update(task["counters"])
         for scope, outcomes in task["verifications"].items():
             checks[scope].update(outcomes)
-    return dict(tasks=len(tasks), completed=completed, abandoned=sum(t["status"] == "abandoned" for t in tasks),
+    return dict(tasks=len(tasks), completed=completed,
+                running=sum(t["status"] == "running" and not t["stalled"] for t in tasks),
+                stalled=sum(t["stalled"] for t in tasks),
+                active_agents=sum(t["operations"]["active_agents"] for t in tasks),
+                reviewed_findings=sum(t["operations"]["reviewed_findings"] for t in tasks),
+                abandoned=sum(t["status"] == "abandoned" for t in tasks),
                 success_rate=completed / len(tasks) if tasks else None,
                 sessions=sum(t["sessions"] for t in tasks), checkpoints=sum(t["checkpoints"] for t in tasks),
                 pre_compaction_checkpoints=sum(t["pre_compaction_checkpoints"] for t in tasks),
@@ -344,7 +410,10 @@ def _aggregate(tasks, children, parents):
 def stats(registry, task_id=None, database=None):
     db = registry.db
     selected = tasks(registry, task_id=task_id)
-    children = agents(registry, task_id, database)
+    source = usage.observations(registry, task_id, database=database)
+    children = _agents(registry, task_id, source, database is not None)
+    automatic = source if database is None else None
+    advisory = source if database is not None else None
     now = time.time()
     projects = defaultdict(list)
     by_task = defaultdict(list)
@@ -358,19 +427,22 @@ def stats(registry, task_id=None, database=None):
                            AND run_id=r.id AND kind='bind') bound_at
                           FROM runs r LEFT JOIN sessions s ON s.run_id=r.id
                           WHERE r.task_id=? ORDER BY r.generation""", key)
-        task["parents"] = [_parent(db, run, database) for run in runs]
+        task["parents"] = [_parent(db, run, advisory, automatic) for run in runs]
+        task["budget_balance"] = budgets.balance(db, key, source=automatic)
         task["sessions"] = sum(run["session_id"] is not None for run in runs)
         parents.extend(task["parents"])
         task["agents"] = by_task[key]
         findings = _rows(db, "SELECT status FROM findings WHERE task_id=?", key)
         task.update(_timing(task, runs, now), findings=len(findings),
                     accepted_findings=sum(r["status"] in ("confirmed", "fixed") for r in findings),
-                    rework=sum(r["attempt"] > 1 or r["role"] == "fixer" for r in task["agents"]),
+                    rework=sum(r["role"] == "fixer" for r in task["agents"]),
                     counters=dict(db.execute("""SELECT c.key,sum(c.value)
                                 FROM steps s, json_each(s.details,'$.counters') c
                                 WHERE s.task_id=? GROUP BY c.key""", (key,))))
         task.update(_outcomes(db, task))
         task["total_tokens"] = _usage(task["agents"] + task["parents"])["total_tokens"] if runs else None
+        task["next_action"] = _action(task)
+        task["operations"] = operations.measure(db, task, runs, now)
         task["summary"] = _aggregate([task], task["agents"], task["parents"])
         projects[task["project_id"]].append(task)
     groups = {key: _aggregate(rows, [a for r in rows for a in r["agents"]],

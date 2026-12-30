@@ -1,6 +1,7 @@
 """Run caller-validated checks and return review evidence for external storage."""
 from fnmatch import fnmatchcase
 import hashlib
+import json
 import math
 import os
 from pathlib import Path
@@ -14,7 +15,7 @@ import time
 
 from . import policy
 from .privacy import REDACTED, redact, redact_output, sensitive_name
-from .workspace import git_environment
+from .workspace import GIT_TIMEOUT, git_environment
 
 
 _OUTPUT_BYTES = 16384
@@ -28,9 +29,14 @@ def _hints(text):
 
 
 def _git(root, *args, exits=(0,)):
+    if args[0] == "diff":
+        # Keep repository stat shortcuts from suppressing same-size replacements.
+        args = ("-c", "core.trustctime=true", "-c", "core.checkStat=default", *args)
     try:
         result = subprocess.run(["git", *args], cwd=root, env={**git_environment(), "LC_ALL": "C"},
-                                capture_output=True, stdin=subprocess.DEVNULL)
+                                capture_output=True, stdin=subprocess.DEVNULL, timeout=GIT_TIMEOUT)
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("git change evidence timed out") from exc
     except OSError as exc:
         raise ValueError("could not run git for change evidence") from exc
     if result.returncode not in exits:
@@ -124,45 +130,279 @@ def _group_survives(proc, deadline):
     return False
 
 
-def _unittest_discovery(command):
-    """Recognize unittest invocations without matching command text inside echo or -c."""
+def _runners(command):
+    """Recognize actual invocations, including wrappers, never arguments to echo or -c."""
     if isinstance(command, str):
-        if "unittest" not in command:
-            return False
         text = policy._strip_comments(command.replace("\\\n", ""))
-        return any(_unittest_discovery(words) for words, _ in policy._command_parts(text))
+        for words, _ in policy._command_parts(text):
+            yield from _runners(words)
+        return
     args, _ = policy._unwrap_wrappers(command)
     if not args:
-        return False
+        return
     name, rest = os.path.basename(args[0]), args[1:]
     if name in policy._SHELLS:
         payload, _ = policy._shell_invocation(rest)
-        return bool(payload and _unittest_discovery(payload))
-    if policy._PYTHON.fullmatch(name):
+        if payload:
+            yield from _runners(payload)
+    elif policy._PYTHON.fullmatch(name):
         rest = policy._python_arguments(rest)
-        if rest[:1] != ["-m"] or len(rest) < 2:
-            return False
-        name, rest = rest[1].removesuffix(".__main__"), rest[2:]
-        if name == "unittest":
-            return not any(arg in ("-h", "--help") for arg in rest)
-    if name in policy._RUNNERS:
+        if (rest[:1] == ["-m"] and len(rest) >= 2 and rest[1].removesuffix(".__main__") == "unittest"
+                and not any(arg in ("-h", "--help") for arg in rest[2:])):
+            yield "unittest"
+    elif name == "go":
+        if rest[:1] == ["-C"]:
+            rest = rest[2:]
+        elif rest and rest[0].startswith("-C="):
+            rest = rest[1:]
+        if rest[:1] == ["test"] and any(x in ("-json", "--json", "-json=true", "--json=true")
+                                        for x in rest[1:]):
+            yield "go-json"
+    elif name in policy._RUNNERS:
         inner, payload, _ = policy._runner_invocation(name, rest)
-        return _unittest_discovery(payload or inner or [])
-    return False
+        yield from _runners(payload or inner or [])
 
 
-_TEST_COUNT = re.compile(rb"\bRan (\d+) tests? in [\d.]+s")
+_COUNT = re.compile(r"Ran (\d{1,10}) tests? in \d+(?:\.\d+)?s")
+_OUTCOME = re.compile(r"(OK|FAILED)(?: \(([^()]*)\))?")
+_STATUS = r" \.\.\. (ok|FAIL|ERROR|skipped .+|expected failure|unexpected success)"
+_VERBOSE = re.compile(r"(\w+) \(([^()]+)\)(.*?)" + _STATUS)
+_HEADER = re.compile(r"(\w+) \(([^()\s]+\.\1)\)")
+_DESCRIPTION = re.compile(r".+" + _STATUS)
+_MAX_NAMES = 2048
+_MAX_LINE = 65536
 
 
-def _capture(proc, timeout, discovery):
+def _unique(pairs):
+    result = dict(pairs)
+    if len(pairs) != len(result):
+        raise ValueError("duplicate JSON key")
+    return result
+
+
+class Inventory:
+    """Stream test evidence separately from the redacted log tail."""
+
+    def __init__(self, runners):
+        self.runner = runners[0]
+        self.expected = len(runners)
+        self.pending = b""
+        self.discard = False
+        self.invalid = len(set(runners)) != 1
+        self.truncated = self.cached = False
+        self.count = None
+        self.summaries = self.collected = self.failed = self.skipped = 0
+        self.cases = {}
+        self.outcomes = dict.fromkeys(("pass", "fail", "skip"), 0)
+        self.packages = {}
+        self.paused = set()
+        self.failure_trace = False
+        self.description_for = None
+
+    def feed(self, chunk):
+        lines = (self.pending + chunk).split(b"\n")
+        self.pending = lines.pop()
+        for raw in lines:
+            if self.discard or len(raw) > _MAX_LINE:
+                self.truncated = True
+                self.discard = False
+                continue
+            line = re.sub(rb"\x1b\[[0-9;]*m", b"", raw).decode(errors="replace").strip()
+            if not line:
+                continue
+            try:
+                if self.runner == "unittest":
+                    self._python(line)
+                else:
+                    self._go(json.loads(line, object_pairs_hook=_unique))
+            except (ValueError, TypeError, AttributeError, RecursionError, UnicodeError):
+                self.invalid = True
+        if len(self.pending) > _MAX_LINE:
+            self.truncated = self.discard = True
+            self.pending = b""
+
+    def _case(self, package, name, nested, state):
+        key = (package, name, nested)
+        if len(name) > 512 or len(package) > 512 or len(self.cases) >= _MAX_NAMES and key not in self.cases:
+            self.truncated = True
+            return
+        if self.cases.get(key) != ("run" if package and state != "run" else None):
+            self.invalid = True
+        self.cases[key] = state
+
+    def _python(self, line):
+        # TextTestRunner puts the first docstring line and outcome on
+        # the line immediately following the canonical method identity.
+        if self.description_for is not None:
+            ident, self.description_for = self.description_for, None
+            description = _DESCRIPTION.fullmatch(line)
+            if (not description or _VERBOSE.fullmatch(line) or line.count(" ... ") != 1
+                    or line.startswith(("FAIL: ", "ERROR: ", "FAILED", "OK (", "Ran ", "NO TESTS RAN"))):
+                self.invalid = True
+            else:
+                self._python_case(ident, "", description[1])
+            return
+        if match := _COUNT.fullmatch(line):
+            if self.count is not None or not int(match[1]):
+                self.invalid = True
+            self.count = int(match[1])
+        elif match := _OUTCOME.fullmatch(line):
+            if self.count is None:
+                self.invalid = True
+                return
+            values = {}
+            for field in match[2].split(", ") if match[2] else ():
+                key, value = field.split("=")
+                if (key not in ("skipped", "failures", "errors", "expected failures", "unexpected successes")
+                        or key in values or not re.fullmatch(r"\d{1,10}", value)):
+                    self.invalid = True
+                    return
+                values[key] = int(value)
+            failed = sum(values.get(k, 0) for k in ("failures", "errors", "unexpected successes"))
+            skipped = values.get("skipped", 0)
+            if ((match[1] == "FAILED") != bool(failed) or skipped + failed > self.count
+                    or skipped >= self.count or values.get("expected failures", 0)):
+                self.invalid = True
+            self.collected += self.count
+            self.skipped += skipped
+            self.failed += failed
+            self.summaries += 1
+            self.count = None
+        elif match := _VERBOSE.fullmatch(line):
+            method, ident, sub, outcome = match.groups()
+            if ident.split(".")[-1] != method:
+                ident += "." + method
+            self._python_case(ident, sub, outcome)
+        elif match := _HEADER.fullmatch(line):
+            self.description_for = match[2]
+        elif line.startswith(("FAIL: ", "ERROR: ")):
+            self.failure_trace = True
+        elif line.startswith(("FAILED", "OK (", "Ran ", "NO TESTS RAN")):
+            self.invalid = True
+
+    def _python_case(self, ident, sub, outcome):
+        if self.count is not None or self.summaries >= self.expected:
+            self.invalid = True
+        state = "pass" if outcome == "ok" else "skip" if outcome.startswith("skipped ") else "fail"
+        self.outcomes[state] += 1
+        self._case("", ident + sub, bool(sub), state)
+
+    def _go(self, event):
+        package, test, action = event.get("Package"), event.get("Test"), event.get("Action")
+        if (not isinstance(package, str) or not package or len(package) > 512
+                or test is not None and (not isinstance(test, str) or not test)):
+            self.invalid = True
+            return
+        if action == "start" and test is None:
+            if package in self.packages or len(self.packages) >= _MAX_NAMES:
+                self.invalid = True
+                return
+            self.packages[package] = "run"
+        elif self.packages.get(package) != "run":
+            self.invalid = True
+        elif action == "output":
+            output = event.get("Output")
+            if (not isinstance(output, str) or test and (package, test, "/" in test) not in self.cases):
+                self.invalid = True
+            elif test is None and "(cached)" in output:
+                self.cached = True
+        elif test and action in ("run", "pass", "fail", "skip"):
+            if (package, test) in self.paused:
+                self.invalid = True
+            if "/" in test:
+                parent = test.rsplit("/", 1)[0]
+                if self.cases.get((package, parent, "/" in parent)) != "run":
+                    self.invalid = True
+            self._case(package, test, "/" in test, action)
+        elif not test and action in ("pass", "skip", "fail"):
+            self.packages[package] = action
+            if action == "fail" or action == "skip" and any(k[0] == package for k in self.cases):
+                self.invalid = True
+        elif not test or action not in ("pause", "cont") or self.cases.get(
+                (package, test, "/" in test)) != "run":
+            self.invalid = True
+        elif action == "pause" and (package, test) not in self.paused:
+            self.paused.add((package, test))
+        elif action == "cont" and (package, test) in self.paused:
+            self.paused.remove((package, test))
+        else:
+            self.invalid = True
+
+    def finish(self):
+        self.feed(b"\n")
+        python = self.runner == "unittest"
+        if python:
+            if (self.description_for is not None or self.count is not None or self.summaries != self.expected
+                    or self.failure_trace and not self.failed):
+                self.invalid = True
+        else:
+            if ("run" in self.packages.values() or "run" in self.cases.values()
+                    or len(self.packages) < self.expected or self.truncated):
+                self.invalid = True
+            self.collected = len(self.cases)
+            self.failed = list(self.cases.values()).count("fail")
+            self.skipped = list(self.cases.values()).count("skip")
+            parents = {(pkg, name.rsplit("/", 1)[0]) for pkg, name, sub in self.cases if sub}
+            if not any(state in ("pass", "fail") and (pkg, name) not in parents
+                       for (pkg, name, _), state in self.cases.items()):
+                self.invalid = True
+        executed = max(0, self.collected - self.skipped)
+        passed = max(0, executed - self.failed)
+        names = {"tests": [], "subtests": []}
+        for (package, name, nested), state in self.cases.items():
+            if (redact_output(name) != name or redact_output(package) != package
+                    or any(not text.isprintable() or "\ufffd" in text for text in (name, package))):
+                self.truncated = True
+                continue
+            names["subtests" if nested else "tests"].append(dict(package=package, name=name, status=state))
+        counts = dict(collected=self.collected, executed=executed, passed=passed,
+                      failed=self.failed, skipped=self.skipped)
+        if python and any(self.outcomes.values()) and self.outcomes != {"pass": passed, "skip": self.skipped,
+                                                                        "fail": self.failed}:
+            self.invalid = True
+        valid = not self.invalid and executed > 0 and executed == passed + self.failed
+        return dict(runner=self.runner, **counts, **names, cached=self.cached, valid=valid,
+                    complete=valid and not self.truncated and len(self.cases) == self.collected,
+                    subtests_available=not python, truncated=self.truncated)
+
+
+def consistent(evidence, runner):
+    if (not isinstance(evidence, dict) or evidence.get("runner") != runner or evidence.get("valid") is not True
+            or any(type(evidence.get(k)) is not int or evidence[k] < 0
+                   for k in ("collected", "executed", "passed", "skipped", "failed"))
+            or not evidence["executed"] or evidence["collected"] != evidence["executed"] + evidence["skipped"]
+            or evidence["executed"] != evidence["passed"] + evidence["failed"]
+            or any(type(evidence.get(k)) is not bool for k in ("complete", "cached", "truncated", "subtests_available"))
+            or not all(isinstance(evidence.get(k), list) for k in ("tests", "subtests"))):
+        return False
+    if (evidence["subtests_available"] != (runner == "go-json")
+            or runner == "go-json" and not evidence["complete"]
+            or runner == "unittest" and any(case.get("status") == "pass" for case in evidence["subtests"]
+                                          if isinstance(case, dict))):
+        return False
+    cases = evidence["tests"] + evidence["subtests"]
+    seen = set()
+    counts = {"pass": 0, "fail": 0, "skip": 0}
+    for case in cases:
+        if (not isinstance(case, dict) or case.get("status") not in ("pass", "fail", "skip")
+                or not isinstance(case.get("name"), str) or not case["name"]
+                or not isinstance(case.get("package"), str) or bool(case["package"]) != (runner == "go-json")):
+            return False
+        seen.add((case["package"], case["name"]))
+        counts[case["status"]] += 1
+    return (len(seen) == len(cases) and not (evidence["complete"] and evidence["truncated"])
+            and (not evidence["complete"] or len(cases) == evidence["collected"])
+            and counts["pass"] <= evidence["passed"] and counts["fail"] <= evidence["failed"]
+            and counts["skip"] <= evidence["skipped"])
+
+
+def _capture(proc, timeout, inventory):
     """Drain both streams into a bounded tail without buffering the whole log."""
     deadline = time.monotonic() + timeout
     tail = bytearray()
     total = 0
     pending = b""
     inside = False
-    summary = b""
-    observed = None
     reason = ""
     try:
         with selectors.DefaultSelector() as selector:
@@ -174,13 +414,8 @@ def _capture(proc, timeout, discovery):
                 chunk = os.read(proc.stdout.fileno(), 65536)
                 total += len(chunk)
                 clean, pending, inside = _filter_keys(pending + chunk, inside, final=not chunk)
-                if discovery and observed is not False:
-                    summary += clean
-                    for match in _TEST_COUNT.finditer(summary):
-                        observed = match[1] != b"0"
-                        if not observed:
-                            break
-                    summary = summary[-128:]
+                if inventory:
+                    inventory.feed(clean)
                 tail.extend(clean)
                 del tail[:-_OUTPUT_BYTES - 1]
                 if not chunk:
@@ -203,8 +438,6 @@ def _capture(proc, timeout, discovery):
     if len(tail) > _OUTPUT_BYTES:
         # Discard the whole cut line. Its assignment/header may already be gone.
         tail = tail[-_OUTPUT_BYTES - 1:].partition(b"\n")[2]
-    if discovery and not reason and code is not None and (observed is False or (code == 0 and not observed)):
-        reason = "unittest discovery reported zero tests" if observed is False else "missing unittest test count"
     output = redact_output(tail.decode(errors="replace"))
     return output[-_OUTPUT_BYTES:], total > _OUTPUT_BYTES, code, reason
 
@@ -214,17 +447,25 @@ def _step(root, step, timeout):
                   output="", truncated=False, failed_hints=[])
     required = step.get("requires")
     if required and shutil.which(required) is None:
-        result.update(reason=f"{required} not installed", status="skipped" if step.get("optional") else "fail")
+        result.update(reason=f"{required} not installed", status="skipped" if step.get("optional") and "inventory" not in step else "fail")
         return result
     started = time.monotonic()
     command = step["cmd"]
-    discovery = _unittest_discovery(command)
+    runners = list(_runners(command))
+    inventory = Inventory(runners) if runners else None
     if isinstance(command, str):
         command = ["bash", "-o", "pipefail", "-c", command]
     try:
         with subprocess.Popen(command, cwd=root, env=git_environment(), start_new_session=True,
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
-            output, truncated, code, reason = _capture(proc, timeout, discovery)
+            output, truncated, code, reason = _capture(proc, timeout, inventory)
+        if inventory:
+            evidence = result["inventory"] = inventory.finish()
+            if not consistent(evidence, inventory.runner) or evidence["failed"]:
+                reason = reason or f"{inventory.runner}: failed, missing, contradictory or zero executed tests"
+        if "inventory" in step:
+            from .acceptance import inventory_error
+            reason = reason or inventory_error(step["inventory"], result.get("inventory"))
         result.update(exit_code=code, output=output, truncated=truncated)
         if code == 0 and not reason:
             result["status"] = "pass"
@@ -278,7 +519,9 @@ _IMPACTS = {
     "contract": {"implementation", "documentation", "quality"},
     "refactor": {"quality", "simplification"},
     "docs": {"documentation"},
+    "comment": {"quality"},
     "broad": set(LENSES),
+    **{risk: set(LENSES) for risk in ("financial", "authorization", "migration", "critical", "uncertain", "disputed")},
 }
 
 
@@ -373,16 +616,19 @@ def change_index(root: Path, base: str = "HEAD", *, previous=None, impacts=()) -
     if _git(root, "rev-parse", "--show-prefix") != b"\n":
         raise ValueError("expected a git workspace root")
     commit = _git(root, "rev-parse", "--verify", "--end-of-options", base + "^{commit}").decode().strip()
-    if _git(root, "ls-files", "-u", "-z"):
-        raise ValueError("unresolved merge in review workspace")
-    if any(record[:1].islower() or record.startswith(b"S ")
-           for record in _git(root, "ls-files", "-v", "-z").split(b"\0")):
-        raise ValueError("hidden index entries prevent a complete review")
+    untracked = []
+    listing = _git(root, "ls-files", "--stage", "-v", "-z", "--cached", "--others", "--exclude-standard")
+    for record in listing.split(b"\0")[:-1]:
+        if record.startswith(b"? "):
+            untracked.append(os.fsdecode(record[2:]))
+        elif not record.split(b"\t", 1)[0].endswith(b" 0"):
+            raise ValueError("unresolved merge in review workspace")
+        elif record[:1].islower() or record.startswith(b"S "):
+            raise ValueError("hidden index entries prevent a complete review")
     cached = _changes(root, "--cached", commit)
     working = _changes(root)
     staged = {name: meta.split()[-1] for name, meta in cached.items()}
     unstaged = {name: meta.split()[-1] for name, meta in working.items()}
-    untracked = _paths(root, "ls-files", "--others", "--exclude-standard", "-z")
     files = {**staged, **unstaged, **dict.fromkeys(untracked, "A")}
     # A staged addition remains new relative to the base after further edits.
     for name in staged.keys() & unstaged.keys():
@@ -406,4 +652,4 @@ def change_index(root: Path, base: str = "HEAD", *, previous=None, impacts=()) -
         impacts.add("docs")
     return dict(base=base, commit=commit, files=files, untracked=untracked, fingerprints=fingerprints,
                 staged=staged, unstaged=unstaged, comparison=comparison, since_previous=delta,
-                suggested_lenses=_suggestions(first, delta, impacts), decision="parent")
+                impacts=sorted(impacts), suggested_lenses=_suggestions(first, delta, impacts), decision="parent")

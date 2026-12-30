@@ -1,8 +1,9 @@
 """Read-only restart diagnostics and explicit, evidence-bound takeover."""
+from contextlib import nullcontext
 import json
 import time
 
-from . import lifecycle as life, t3
+from . import budgets, lifecycle as life, receipts, t3, usage
 from .artifacts import plan_id, read_artifact
 from .privacy import redact, safe_json
 
@@ -47,10 +48,10 @@ def _pending_results(db, task_id):
     """, (task_id, *statuses))
 
 
-def _result_action(db, task_id, attempt):
+def _result_action(registry, task_id, attempt, source):
     from .dispatch import _adoptable
 
-    if attempt["status"] == "stopped" and _adoptable(db, task_id, attempt["request_id"]):
+    if attempt["status"] == "stopped" and _adoptable(registry, task_id, attempt["request_id"], source):
         return "adopt_or_discard"
     return "discard"
 
@@ -103,12 +104,14 @@ def bundle(registry, task_id, *, job_offset=0):
     result.update({key: _summary(details.get(key)) for key in
                    ("goal", "constraints", "budgets", "restrictions")})
     result["mode"] = row["mode"]
+    source = usage.observations(registry, task_id)
+    result["budget_balance"] = budgets.balance(db, task_id, source=source)
     result["interrupted"] = (row["run_status"] in ("running", "awaiting_bind")
                              and row["expires_at"] <= time.time())
     result["jobs"] = _page(unresolved(db, task_id, offset=job_offset), job_offset)
     result["pending_results"] = _sample(_pending_results(db, task_id))
     for attempt in result["pending_results"]["entries"]:
-        attempt["action"] = _result_action(db, task_id, attempt)
+        attempt["action"] = _result_action(registry, task_id, attempt, source)
     result["findings"] = _sample(db.execute(
         """SELECT id,status,severity,summary,path,line,agent_id FROM findings WHERE task_id=?
            ORDER BY status IN ('open','confirmed') DESC,rowid DESC""", (task_id,)))
@@ -158,7 +161,8 @@ def bundle(registry, task_id, *, job_offset=0):
         from . import verification
 
         try:
-            fresh = verification.require_green(registry, verification.snapshot(registry, task_id))
+            proof = verification._capture(registry, task_id, lambda _: current)[0]
+            fresh = verification.require_green(registry, proof)
         except ValueError:
             pass
     for check in checks:
@@ -166,6 +170,9 @@ def bundle(registry, task_id, *, job_offset=0):
     if action == "continue":
         if result["pending_results"]["entries"]:
             action = result["pending_results"]["entries"][0]["action"]
+        elif usage.contradicted(registry, task_id, source=source):
+            action = "inspect_blocker"
+            result["blocker"] = "completed agent usage model mismatch"
         elif checks and checks[0]["stale"]:
             action = "reverify"
     if action != "restore_recorded_workspace":
@@ -197,8 +204,8 @@ def _owner_evidence(row, new_owner, proof):
             "source": life._text(proof.get("source"))}
 
 
-def _jobs(db, task_id, evidence):
-    from .dispatch import _bind, _identities
+def _jobs(registry, row, evidence, repairs, snapshot):
+    db, task_id = registry.db, row["task_id"]
 
     if not isinstance(evidence, (tuple, list)) or not all(isinstance(p, dict) for p in evidence):
         raise ValueError("expected T3 reconciliation records")
@@ -209,13 +216,26 @@ def _jobs(db, task_id, evidence):
         proof = by_request.pop(job["request_id"], None)
         if not proof or proof.get("status") not in TERMINAL_JOBS:
             raise ValueError("unresolved T3 request, reconcile before resume")
+        proof = dict(proof)
+        correcting = "repair_reason" in proof
+        if correcting:
+            reason = proof.pop("repair_reason")
+            repairs.append(receipts.correct(registry, row, job["request_id"], proof, reason, snapshot))
+            job = db.execute("SELECT * FROM agents WHERE id=?", (job["id"],)).fetchone()
+        details = json.loads(db.execute("SELECT details FROM agents WHERE id=?", (job["id"],)).fetchone()[0])
+        repaired = details.get("repaired_v1")
+        if repaired and proof.get("status") != repaired:
+            raise ValueError("contradictory repaired T3 settlement")
         task = proof.get("taskId")
         status = proof["status"]
         fields = {"request_id", "status", "source", "taskId", "childThreadId",
                   "environmentId", "clientRequestId", *t3.RUN_IDS}
         if status not in ("stopped", "not_dispatched"):
             t3.validate_status(proof, status)
+            t3.validate_access(proof, details)
             fields.update(t3.SETTLEMENT_FIELDS)
+            if details.get("scope") == []:
+                fields.add("changedFiles")
         if proof.keys() - fields:
             raise ValueError("unexpected T3 evidence fields")
         if status == "not_dispatched":
@@ -225,8 +245,8 @@ def _jobs(db, task_id, evidence):
                                                               *t3.RUN_IDS))
                     or any(job[k] is not None for k in ("t3_task_id", "thread_id", "t3_run_id", "environment_id"))):
                 raise ValueError("cannot rule out T3 dispatch")
-        else:
-            _bind(db, job, _identities(job, proof))
+        elif not correcting:
+            receipts.bind(registry, job, receipts.identities(job, proof))
         source = life._text(proof.get("source"))
         # Host completion alone never constitutes an accepted result.
         db.execute("UPDATE agents SET status=?,updated_at=? WHERE id=?",
@@ -277,11 +297,15 @@ def resume(registry, task_id, owner, generation, *, stopped=None, jobs=(), check
         changes = {"fingerprint": current["fingerprint"], "source": life._text(changes.get("source"))}
     elif changes is not None:
         raise ValueError("unexpected change evidence")
-    with registry.transaction() as db:
+    repairing = isinstance(jobs, (tuple, list)) and any(isinstance(job, dict) and "repair_reason" in job for job in jobs)
+    projection = receipts.host_snapshot(registry) if repairing else nullcontext()
+    with registry.allocation_lock(), registry.transaction() as db, projection as snapshot:
         if life.state(db, task_id) != row:
             raise ValueError("concurrent transition, refresh recovery evidence")
         life._reservations(db, row)
-        reconciled = list(_jobs(db, task_id, jobs))
+        life.requirements(registry, task_id)
+        repairs = []
+        reconciled = list(_jobs(registry, row, jobs, repairs, snapshot))
         interrupted = _checks(db, task_id, checks)
         if proof:
             life._end(db, row, "interrupted", {"stopped": proof})
@@ -291,6 +315,11 @@ def resume(registry, task_id, owner, generation, *, stopped=None, jobs=(), check
         new = life._start(db, task_id, row["workspace_id"], row["mode"], owner,
                           generation + 1, ttl, row["details"]["proposal"],
                           "running" if current else "awaiting_bind", thread_id, environment_id)
+        for audit in repairs:
+            registry.event(task_id, "identity_repaired", audit, run_id=new["run_id"],
+                           db=db, fence=life.fence_for(new))
+        source = usage.observations(registry, task_id, repair_snapshot=snapshot)
+        usage.update(registry, task_id, source=source)
         life._record(registry, db, new, "resume",
                      {"previous_run": row["run_id"], "stopped": proof,
                       "jobs": reconciled, "checks": interrupted, "changes": changes}, current)
@@ -299,7 +328,10 @@ def resume(registry, task_id, owner, generation, *, stopped=None, jobs=(), check
             # The prior owner may already have requested the host handoff.
             result["next_action"] = "verify_and_bind_worktree"
         elif attempt := _pending_results(db, task_id).fetchone():
-            result["next_action"] = _result_action(db, task_id, attempt)
+            result["next_action"] = _result_action(registry, task_id, attempt, source)
+        elif usage.contradicted(registry, task_id, source=source):
+            result["next_action"] = "inspect_blocker"
+            result["blocker"] = "completed agent usage model mismatch"
         else:
             result["next_action"] = "inspect_progress_and_reverify"
         return result

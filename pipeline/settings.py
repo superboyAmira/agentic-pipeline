@@ -3,7 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from . import config, lifecycle as life
+from . import acceptance, config, lifecycle as life
 from .privacy import redact
 
 
@@ -25,14 +25,58 @@ def load_layers(db, row):
     return {scope: json.loads(values.get(scope, "{}")) for scope in SCOPES}
 
 
+def pins(layers, requirements):
+    names = {entry["step"] for entry in acceptance.criteria(requirements)}
+    return [dict(scope=scope, step=step) for scope in SCOPES for step in layers[scope].get("steps", [])
+            if "inventory" in step or step["name"] in names]
+
+
+def script_digest(root, details):
+    """Pin dependencies separately so external scripts cannot satisfy repository pins."""
+    commands = {pin["step"]["cmd"] for pin in details.get("check_pins", [])}
+    commands.update(step["cmd"] for step in details["restrictions"].get("steps", [])
+                    if not step.get("optional"))
+    return layers_digest(sorted(set(config._script_inputs(root, commands))))
+
+
+def check_pins(registry, row):
+    """Check both creation and binding records. Pre-upgrade records may lack these keys."""
+    life.requirements(registry, row["task_id"])
+    for record in registry.db.execute("SELECT details FROM events WHERE task_id=? AND kind IN ('new','bind')",
+                                      (row["task_id"],)):
+        event = json.loads(record[0])
+        for key, field in (("baseline_digest", "verification_requirements"), ("pins_digest", "check_pins")):
+            if key in event and layers_digest(row["details"].get(field, [])) != event[key]:
+                raise ValueError("verification requirements digest mismatch")
+        if "scripts_digest" in event and script_digest(Path(row["path"]), row["details"]) != event["scripts_digest"]:
+            raise ValueError("mandatory verification script inputs changed")
+
+
+def check_inventory(db, task_id, resolved):
+    """Bootstrap and later additions become mandatory once submitted to the parent runner."""
+    prior = db.execute("""SELECT DISTINCT pin.value FROM events e, json_each(e.details,'$.inventory_pins') pin
+                          WHERE e.task_id=? AND e.kind='check_started'""", (task_id,))
+    current = set(config.inventory_pins(resolved["steps"]))
+    if any(pin[0] not in current for pin in prior):
+        raise ValueError("mandatory inventory changed")
+
+
 def layers_digest(layers):
     return hashlib.sha256(json.dumps(layers, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
 def effective_config(registry, task_id):
     row = life.state(registry.db, task_id)
-    life.inspect_bound(row)
-    return resolve_layers(row, load_layers(registry.db, row))
+    life.bound_proof(row)
+    return checked_config(registry, row)
+
+
+def checked_config(registry, row):
+    """Resolve external inputs after the caller has inspected this bound row."""
+    check_pins(registry, row)
+    result = resolve_layers(row, load_layers(registry.db, row))
+    check_inventory(registry.db, row["task_id"], result)
+    return result
 
 
 def resolve_layers(row, layers):
@@ -44,12 +88,22 @@ def resolve_layers(row, layers):
         merged[field] = local.get(field, []) + project.get(field, [])
     for field in ("steps", "local_checks"):
         selected = {item["name"]: item for item in project.get(field, [])}
-        selected.update({item["name"]: item for item in local.get(field, [])})
+        for item in local.get(field, []):
+            existing = selected.get(item["name"])
+            if existing and "inventory" in existing and existing != item:
+                raise ValueError("cannot override project inventory")
+            selected[item["name"]] = item
         merged[field] = list(selected.values())
-    resolved = config.resolve_config(Path(row["path"]), local=merged,
+    names = {entry["step"] for entry in acceptance.criteria(row["details"].get("acceptance", {}))}
+    pinned = row["details"].get("check_pins", [])
+    resolved = config.resolve_config(Path(row["path"]), local=merged, acceptance_names=names,
+                                     pinned_steps=[pin["step"] for pin in pinned],
                                      company=layers["organization"], global_config=layers["global"],
                                      restrictions=row["details"]["restrictions"],
                                      baseline=row["details"]["verification_requirements"])
+    for pin in pinned:
+        if pin["step"] not in layers[pin["scope"]].get("steps", []) or pin["step"] not in resolved["steps"]:
+            raise ValueError("mandatory verification input changed")
     if redact(resolved) != resolved:
         raise ValueError("unsafe verification configuration")
     return resolved

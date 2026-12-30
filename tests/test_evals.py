@@ -7,6 +7,21 @@ from tests.test_dispatch import PipelineFixture
 
 
 class EvalTests(PipelineFixture):
+    def test_invalid_timeout_never_creates_an_attempt_or_suite(self):
+        for timeout in (True, False, None, -1, 0, 86401, 1.5, "1", float("nan"), float("inf")):
+            for command, args in ((evals.run, ("case", "label")), (evals.suite, ("label",))):
+                with self.subTest(timeout=timeout, command=command), self.assertRaisesRegex(ValueError, "timeout"):
+                    command(self.registry, *args, timeout=timeout)
+        self.assertIsNone(self.db.execute("SELECT 1 FROM evals").fetchone())
+
+    def test_isolated_eval_prefix_preserves_runner_checks(self):
+        (self.root / "test_skipped.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n def test_a(self): self.skipTest('off')\n")
+        result, steps = evals._check(self.root, [dict(name="test", cmd="python3 -m unittest discover")],
+                                    10, evals._environment(self.home))
+        self.assertIs(result, False)
+        self.assertEqual(steps[0]["exit_code"], 0)
+
     def test_stats_summarizes_all_labels_from_one_query(self):
         for key, label, success in (("a", "before", True), ("b", "after", False), ("c", "before", None)):
             self.db.execute("INSERT INTO evals(id,status,details) VALUES(?,?,?)",
@@ -94,6 +109,26 @@ class EvalTests(PipelineFixture):
         self.assertFalse(self.db.execute("SELECT 1 FROM evals WHERE status='verified'").fetchone())
         self.assertFalse(list(self.registry.root.glob("*/checkout")))
 
+    def test_candidate_cannot_exchange_acceptance_operands_using_links(self):
+        (self.root / "bad.py").write_text("import sys\nraise SystemExit(int('--help' not in sys.argv))\n")
+        (self.root / "good.py").write_text("pass\n")
+        gate, smoke = self.root / "gate.py", self.root / "smoke.py"
+        gate.symlink_to("bad.py")
+        smoke.symlink_to("good.py")
+        self.git("add", "gate.py", "smoke.py", "bad.py", "good.py")
+        self.git("commit", "-qm", "Checks")
+        evals.record(self.registry, self.root, "links", acceptance=["python3 gate.py", "python3 smoke.py --help"])
+        gate.unlink()
+        smoke.unlink()
+        gate.symlink_to("good.py")
+        smoke.symlink_to("bad.py")
+        self.git("add", "gate.py", "smoke.py")
+        self.git("commit", "-qm", "Exchange script targets")
+        with patch.object(evals, "_check", wraps=evals._check) as check:
+            result = evals.run(self.registry, "links", "after", candidate="HEAD")
+        self.assertEqual(result["status"], "error", result)
+        check.assert_not_called()
+
     def test_candidate_cannot_replace_acceptance_script_before_checks(self):
         script = self.root / "acceptance.py"
         script.write_text("raise SystemExit(1)\n")
@@ -172,3 +207,102 @@ class EvalTests(PipelineFixture):
         self.assertEqual(failed["status"], "error")
         self.assertIsNone(failed["success"])
         self.assertIsNone(failed["verify_pass"])
+
+    def test_ordered_suite_manifest_repeatability_and_comparison(self):
+        evals.record(self.registry, self.root, "a", acceptance=["true"])
+        evals.record(self.registry, self.root, "b", acceptance=["false"])
+        first = evals.suite(self.registry, "before", order="reverse", repetitions=2)
+        self.assertEqual(first["status"], "failed")
+        self.assertEqual(first["failures"], {"failed": 2})
+        self.assertEqual([r["case"] for r in first["results"]], ["b", "a"] * 2)
+        self.assertEqual([r["id"] for r in first["results"]], first["attempts"])
+        report = evals.report(self.registry, "before")
+        self.assertEqual(report["suites"][0]["pins"], first["pins"])
+        self.assertEqual((report["runs"], report["passed"]), (4, 2))
+        with self.assertRaises(ValueError):
+            evals.suite(self.registry, "before")
+        for args in (dict(names=["a", "a"]), dict(names=["missing"]), dict(repetitions=True)):
+            with self.assertRaises(ValueError):
+                evals.suite(self.registry, "bad", **args)
+        second = evals.suite(self.registry, "after", names=["a"])
+        self.assertTrue(second["success"])
+        comparison = evals.compare(self.registry, "before", "after")
+        self.assertEqual(comparison["comparisons"][0]["delta"], 0)
+        self.assertIsNone(comparison["comparisons"][1]["delta"])
+        self.assertFalse(evals.unresolved(self.registry))
+        self.assertFalse(list(self.registry.root.glob("*/checkout")))
+
+    def test_interrupt_marks_manifest_and_pending_attempts_incomplete(self):
+        evals.record(self.registry, self.root, "a", acceptance=["true"])
+        def interrupt(registry, case, result, candidate, timeout):
+            if result.get("repetition") == 1:
+                result.update(verify_pass=True, acceptance_pass=True)
+                return
+            if result.get("suite_id"):
+                stored = self.db.execute("SELECT score,details FROM evals WHERE status='provisional'").fetchone()
+                self.assertIsNone(stored["score"])
+                self.assertIsNone(json.loads(stored["details"])["success"])
+            raise KeyboardInterrupt
+        with patch.object(evals, "_evaluate", interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                evals.suite(self.registry, "interrupted", repetitions=3)
+            with self.assertRaises(KeyboardInterrupt):
+                evals.run(self.registry, "a", "alone")
+        report = evals.report(self.registry, "interrupted")
+        self.assertEqual(report["suites"][0]["status"], "suite_incomplete")
+        self.assertEqual(report["runs"], 3)
+        self.assertEqual(report["measured"], 0)
+        self.assertFalse(evals.unresolved(self.registry))
+        self.assertIsNone(evals.report(self.registry, "alone")["success_rate"])
+        self.assertTrue(evals.suite(self.registry, "again")["success"])
+
+    def test_crash_rows_block_duplicates_and_require_stopped_evidence(self):
+        evals.record(self.registry, self.root, "a", acceptance=["true"])
+        with patch.object(evals, "_evaluate", side_effect=RuntimeError), patch.object(
+                evals, "_interrupt", side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError):
+                evals.suite(self.registry, "crash", repetitions=2)
+        manifest, attempt, queued = evals.unresolved(self.registry)
+        self.assertEqual(queued["status"], "queued")
+        with self.assertRaises(ValueError):
+            evals.run(self.registry, "a", "again")
+        key = manifest["id"]
+        proof = dict(id=key, status="stopped", source="host-check", childrenStopped=True)
+        for invalid in (None, dict(proof, childrenStopped=1), dict(proof, id="other"), proof):
+            with self.assertRaises(ValueError):
+                evals.recover(self.registry, key, invalid)
+        with patch("os.kill", side_effect=ProcessLookupError):
+            with self.assertRaises(ValueError):
+                evals.recover(self.registry, attempt["id"], dict(proof, id=attempt["id"]))
+            evals.recover(self.registry, key, proof)
+            with self.assertRaises(ValueError):
+                evals.recover(self.registry, key, proof)
+        self.assertFalse(evals.unresolved(self.registry))
+        self.assertIsNone(evals.report(self.registry, "crash")["success_rate"])
+
+    def test_replaced_temporary_directory_and_legacy_crash_are_never_deleted(self):
+        with self.assertRaises(ValueError):
+            with evals._temporary(self.registry) as path:
+                path.rename(self.home / "moved")
+                path.mkdir()
+                (path / "unknown").touch()
+        self.assertTrue((path / "unknown").exists())
+        self.db.execute("""INSERT INTO evals(id,name,status,details)
+                           VALUES('old','old','running','{"case":"old","label":"v","success":true}')""")
+        self.assertIsNone(evals.report(self.registry)["success_rate"])
+        evals.recover(self.registry, "old", dict(id="old", status="stopped", source="checked", childrenStopped=True))
+        self.assertFalse(evals.unresolved(self.registry))
+        self.assertTrue((path / "unknown").exists())
+
+    def test_suite_missing_attempt_is_not_complete_or_reused_by_legacy_run(self):
+        evals.record(self.registry, self.root, "a", acceptance=["true"])
+        def passed(registry, case, result, candidate, timeout):
+            result.update(verify_pass=True, acceptance_pass=True)
+        with patch.object(evals, "_evaluate", passed):
+            manifest = evals.suite(self.registry, "smoke", repetitions=2)
+        with self.assertRaises(ValueError):
+            evals.run(self.registry, "a", "smoke")
+        self.db.execute("DELETE FROM evals WHERE id=?", (manifest["attempts"][1],))
+        report = evals.report(self.registry, "smoke")
+        self.assertIsNone(report["success_rate"])
+        self.assertIsNone(report["suites"][0]["success"])

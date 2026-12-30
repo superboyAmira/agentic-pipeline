@@ -17,11 +17,19 @@ access decisions.
 
 ```bash
 ap() { "$HOME/.local/bin/agentic-pipeline" --profile personal "$@"; }
+ap profiles
 ap tasks
 ap resume --search 'invoice retry'
 ap status AL-007
 ap requirements AL-007
 ```
+
+`ap profiles` lists private profile directory names with a registry and the
+chosen name. It opens no peer database. Do not infer access from a name.
+With a fresh authorized host catalog, run
+`printf '%s' "$caps" | ap providers --capabilities -`. Check `parent.available`
+and each required preset's `available` and diagnostic `reason`. No CLI
+command discovers live models, changes settings or delegates to T3.
 
 These commands inspect state. In a fresh chat, "resume AL-007" or
 "find my invoice retry task" means identify the existing reservation first.
@@ -31,7 +39,11 @@ CI, constraints and approval boundaries. Check existing reservations with
 `ap worktrees`. For review-only, first pin the target branch and SHA and
 the intended comparison separately as described in workflow.md. `new --base`
 selects the checkout HEAD. Use a unique owner per run. Supply the real T3
-thread and environment IDs when known.
+thread and environment IDs from trusted host context as `thread_id` and
+`environment_id`. Omit unavailable flags and report the gap. Never invent
+IDs. Without a parent thread the CLI cannot measure parent spend. Do not
+claim task-wide hard token enforcement from child totals alone. If required,
+obtain the binding and authorized measurements before dispatch.
 
 Before editing or delegating, including on resume, obtain the absolute
 checkout root of the current T3 thread from trusted host context as
@@ -43,6 +55,7 @@ stop and continue in the correct existing checkout. Every dispatch requires
 ```bash
 owner=$(python3 -I -c 'import uuid; print(uuid.uuid4().hex)')
 ap new "$PWD" --goal 'Prevent duplicate invoice retries' --owner "$owner" \
+  --thread-id "$thread_id" --environment-id "$environment_id" \
   --mode full --constraint 'Keep the public API stable' \
   --budgets '{"max_agents":32,"max_parallel":3,"max_retries":2}'
 ```
@@ -63,11 +76,32 @@ ap recovery "$id"
 ap requirements "$id"
 ```
 
+Default mode is full and default review policy is strict. Keep the parent
+on Astra. Obtain explicit task-specific permission for delegation, auto
+runtime, private inputs and every transfer to a provider. Use the existing
+grant within its scope. Every launch, retry and fallback uses
+`runtimeMode: auto`. Host policies can still prompt. Never auto-approve a
+request or change host settings to avoid a prompt. Before dispatching an
+OpenCode reader, prepare the changed-file list and scoped, sanitized
+evidence as described in roles.md. Require native Read, Glob and Grep
+only within the checkout, no shell or command execution, and a partial
+result if evidence is insufficient. Read roles.md before choosing
+`new --routes`. Use `new --benchmark` for fixed benchmarks.
+Workflow eval and benchmark runs lock default routes. No override or
+fallback applies. Do not change roles or budgets on takeover.
+
 After creation and before resuming, read the full redacted goal, constraints,
 restrictions and budgets with read-only `ap requirements "$id"`. The CLI
 returns `verified=true` when the digest matches the creation event. Stop on
 integrity errors. For legacy tasks with `verified=false` and a null digest,
 confirm the original requirements with the user before proceeding.
+
+Inspect `routing_v1` for pinned targets, access, approval reference and
+normalized limits. A legacy task without a policy uses the original
+defaults and cannot switch routes. For a read-only recommendation use
+`ap next "$id" --view compact` or `--view diagnostic`. Validate the current
+checkout, ownership, evidence and remaining budget before action. Advice
+cannot approve a plan, handoff, waiver, receipt or publication.
 
 Reinitialize helpers and identifiers from verified session state in new
 shells. Never impersonate a prior owner. If `path` is null, follow the
@@ -119,3 +153,8 @@ The installer refuses foreign paths, redirected directories and modified
 payloads. If extra user files remain inside a release after uninstall, the
 remaining directory is unowned and blocks reinstallation. Inspect and
 preserve those files separately before retrying. Never force a replacement.
+
+Before rollback stop work and verify compatibility with every active
+profile. Finish protected tasks with a compatible release or leave the
+profile untouched. A release pointer change never restores the registry,
+artifacts or source. Preserve a consistent offline copy as in recovery.md.

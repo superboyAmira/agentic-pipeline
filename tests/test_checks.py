@@ -25,6 +25,21 @@ class Checks(unittest.TestCase):
         self.root = Path(folder.name).resolve()
         self.config = {"steps": [step("first"), step("second")]}
 
+    def test_git_evidence_timeout_is_bounded(self):
+        with patch("pipeline.checks.subprocess.run", side_effect=subprocess.TimeoutExpired("git", 1)) as run:
+            with self.assertRaisesRegex(ValueError, "timed out"):
+                change_index(self.root)
+        self.assertTrue(0 < run.call_args.kwargs["timeout"] <= 60)
+
+    def test_invalid_timeouts_rejected_before_launch(self):
+        with patch("pipeline.checks.subprocess.Popen") as launch:
+            for value in (True, False, 0, -1, None, "2", float("nan"), float("inf"), float("-inf")):
+                for config in (dict(self.config, timeout_s=value), dict(steps=[step("bad", timeout=value)]),
+                               dict(steps=[step("bad", timeout_s=value)])):
+                    with self.subTest(config=config), self.assertRaisesRegex(ValueError, "positive timeouts"):
+                        run_checks(self.root, config)
+            launch.assert_not_called()
+
     def test_scope_and_full_verdict(self):
         full = run_checks(self.root, self.config)
         self.assertTrue(full["green"])
@@ -230,6 +245,22 @@ class Evidence(unittest.TestCase):
         self.assertIn("documentation", contract["suggested_lenses"])
         self.assertIn("implementation", contract["suggested_lenses"])
 
+    def test_index_batches_listing_and_detects_replacement_with_preserved_mtime(self):
+        self.git("config", "core.trustctime", "false")
+        self.git("config", "core.checkStat", "minimal")
+        path = self.root / "first.py"
+        before = change_index(self.root)
+        meta = path.stat()
+        replacement = self.root / "replacement"
+        replacement.write_text("other\n")
+        os.utime(replacement, ns=(meta.st_atime_ns, meta.st_mtime_ns))
+        replacement.replace(path)
+        with patch("pipeline.checks.subprocess.run", wraps=subprocess.run) as run:
+            after = change_index(self.root, previous=before)
+        self.assertEqual(sum("ls-files" in call.args[0] for call in run.call_args_list), 1)
+        self.assertIn("first.py", after["since_previous"])
+        self.assertIn("+other", after["comparison"]["patch"])
+
     def test_hidden_index_flags_block_incomplete_review(self):
         for flag in ("assume-unchanged", "skip-worktree"):
             with self.subTest(flag=flag):
@@ -345,3 +376,128 @@ class Evidence(unittest.TestCase):
         self.assertEqual(index["unstaged"]["first.py/ordinary"], "M")
         self.assertIn("+visible fixture", index["comparison"]["patch"])
         self.assertIn("+new draft", index["comparison"]["patch"])
+
+
+class InventoryTests(unittest.TestCase):
+    def evidence(self, events, *, runner="go-json"):
+        from pipeline.checks import Inventory
+
+        stream = Inventory([runner])
+        text = events if isinstance(events, str) else "\n".join(json.dumps(event) for event in events)
+        data = text.encode()
+        for start in range(0, len(data), 137):
+            stream.feed(data[start:start+137])
+        return stream.finish()
+
+    def test_go_stream_requires_consistent_named_execution(self):
+        from pipeline.acceptance import inventory_error
+
+        def event(action, name=None, **extra):
+            return dict(Package="project", Action=action, **({"Test": name} if name else {}), **extra)
+
+        start, finish = event("start"), event("pass")
+        run, passed, skipped = [event(action, "TestPay") for action in ("run", "pass", "skip")]
+        nested = [event(action, "TestPay/EUR") for action in ("run", "pass")]
+        long = event("output", Output="." * 18000)
+        success = [start, run, *nested, passed, long, finish]
+        inventory = self.evidence(success)
+        self.assertTrue(inventory["valid"])
+        self.assertEqual((inventory["collected"], inventory["executed"], inventory["passed"]), (2, 2, 2))
+        spec = dict(tests=["TestPay"], subtests=["project::TestPay/EUR"])
+        self.assertFalse(inventory_error(spec, inventory))
+        for invalid in ([start, finish], [start, run, skipped, finish], [start, passed, finish],
+                        [start, run, passed, skipped, finish], [start, run, run, passed, finish],
+                        [start, run, *nested, finish], [start, *nested, finish],
+                        [start, run, nested[0], event("skip", "TestPay/EUR"), passed, finish],
+                        [start, run, passed, event("fail")], success[:-1], success + [passed]):
+            self.assertFalse(self.evidence(invalid)["valid"], invalid[:2])
+        mixed = [start, run, passed, event("run", "TestOther"), event("skip", "TestOther"), finish]
+        cached = self.evidence([*success[:-1], event("output", Output="ok project (cached)"), finish])
+        self.assertTrue(cached["cached"])
+        self.assertTrue(inventory_error(spec, cached))
+        self.assertTrue(inventory_error(spec, self.evidence(mixed)))
+        self.assertFalse(inventory_error(dict(tests=["TestPay"], allow_skips=True), self.evidence(mixed)))
+        self.assertTrue(inventory_error(dict(tests=["TestOther"], allow_skips=True), self.evidence(mixed)))
+        self.assertTrue(inventory_error(dict(subtests=["TestPay/USD"]), inventory))
+        for changed in (dict(executed=0), dict(passed=1), dict(skipped=1), dict(tests=[]),
+                        dict(complete=False), dict(truncated=True), dict(failed=1), dict(valid=False)):
+            self.assertTrue(inventory_error(spec, dict(inventory, **changed)))
+
+    def test_verbose_docstrings_retain_only_method_names_and_match_summary(self):
+        from io import StringIO
+        from pipeline.acceptance import inventory_error
+
+        class Example(unittest.TestCase):
+            def test_documented(self):
+                """First line with PRIVATE text.
+                The runner uses the first line only.
+                """
+
+            def test_plain(self):
+                pass
+
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(Example)
+        names = [case.id() for case in suite]
+        stream = StringIO()
+        unittest.TextTestRunner(stream=stream, verbosity=2).run(suite)
+        evidence = self.evidence(stream.getvalue(), runner="unittest")
+        self.assertTrue(evidence["valid"], evidence)
+        self.assertEqual(evidence["passed"], 2)
+        self.assertEqual([case["name"] for case in evidence["tests"]], names)
+        self.assertFalse(inventory_error(dict(tests=names), evidence))
+        self.assertNotIn("PRIVATE", json.dumps(evidence))
+
+        header = "test_real (case.T.test_real)\n"
+        summary = "Ran 1 test in 0.001s\nOK\n"
+        for text in (header + summary, header + "test_fake (case.T.test_fake) ... ok\n" + summary,
+                     header + "first ... FAIL\n" + summary, header + "first ... skipped 'off'\n" + summary,
+                     header + "first ... FAIL ... ok\n" + summary, "FAILED (fake)\n" + summary,
+                     header + "interrupted\nfirst ... ok\n" + summary,
+                     header + "first ... ok\n" + header + "second ... ok\n" + summary,
+                     summary + header + "late ... ok\n"):
+            with self.subTest(text=text):
+                self.assertFalse(self.evidence(text, runner="unittest")["valid"])
+
+    def test_python_contradictory_or_incomplete_summaries(self):
+        from pipeline.acceptance import inventory_error
+        from pipeline.checks import _runners
+
+        self.assertEqual(list(_runners("env go test ./... -json")), ["go-json"])
+        self.assertEqual(list(_runners("bash -c 'go test -json=true .'")), ["go-json"])
+        self.assertFalse(list(_runners("echo 'go test -json'")))
+        line = "test_a (case.T.test_a) ... ok\n"
+        summary = "Ran 1 test in 0.001s\nOK\n"
+        for data in ("", line, summary * 2, "Ran 1 test in 0.001s\n", line + line + summary,
+                     line + summary.replace("OK", "OK (skipped=1)"), summary.replace("OK", "OK (errors=1)"),
+                     summary.replace("1 test", "0 tests"), line + summary.replace("1 test", "2 tests")):
+            self.assertFalse(self.evidence(data, runner="unittest")["valid"], data)
+        for data in (summary, "x" * 70000 + "\n" + line + summary):
+            evidence = self.evidence(data, runner="unittest")
+            self.assertTrue(evidence["valid"])
+            self.assertTrue(inventory_error(dict(tests=["case.T.test_a"]), evidence))
+        subtest = "test_a (case.T.test_a) (x=1) ... skipped 'disabled'\n"
+        evidence = self.evidence(subtest + summary.replace("OK", "OK (skipped=1)"), runner="unittest")
+        self.assertFalse(evidence["valid"])
+        self.assertEqual(evidence["subtests"][0]["name"], "case.T.test_a (x=1)")
+
+    def test_real_python_skips_verbose_names_and_unavailable_subtests(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            fixture = root / "test_suite.py"
+            skipped = "import unittest\nclass T(unittest.TestCase):\n def test_a(self): self.skipTest('x')\n"
+            fixture.write_text(skipped)
+            command = "python3 -B -m unittest discover"
+            for args in ("", " -v", " -q; printf '%20000s' x"):
+                result = run_checks(root, dict(steps=[step("test", command + args)]))
+                self.assertFalse(result["green"])
+                self.assertEqual(result["steps"][0]["inventory"]["executed"], 0)
+            fixture.write_text(skipped + " def test_b(self):\n  with self.subTest(n=1): pass\n")
+            required = dict(tests=["test_suite.T.test_b"], allow_skips=True)
+            for spec, expected in ((required, True), (dict(required, subtests=["test_suite.T.test_b (n=1)"]), False),
+                                   (dict(required, allow_skips=False), False)):
+                result = run_checks(root, dict(steps=[step("test", command + " -v; printf '%20000s' x",
+                                                           inventory=spec)]))
+                self.assertEqual(result["green"], expected, result)
+                self.assertTrue(result["steps"][0]["truncated"])
+            for cmd in ("true", command):
+                self.assertFalse(run_checks(root, dict(steps=[step("test", cmd, inventory=required)]))["green"])

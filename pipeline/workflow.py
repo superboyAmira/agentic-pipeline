@@ -6,7 +6,7 @@ from pathlib import Path
 import time
 from uuid import uuid4
 
-from . import analytics, batch, dispatch, lifecycle as life, usage, verification, workspace
+from . import acceptance, analytics, batch, dispatch, lifecycle as life, reviews, usage, verification, workspace
 from .artifacts import read_artifact
 from .privacy import redact, safe_json
 
@@ -16,6 +16,7 @@ HANDOFF = ("9", "10")
 DELIVERY = EXECUTION + REVIEWS + HANDOFF
 ORDERS = {"quick": EXECUTION, "full": ("0", "1", "2", "3") + DELIVERY,
           "from-plan": DELIVERY, "review-only": REVIEWS, "pr-only": HANDOFF, "eval": DELIVERY}
+SEVERITY = ("info", "minor", "major", "critical", "blocker")
 COUNTERS = {"task_retries": 2, "verify_repairs": 3, "review_rounds": 3, "plan_revisions": 3}
 
 
@@ -91,8 +92,14 @@ def _approved_plan(registry, row):
 
 def _initial_items(registry, row):
     if row["mode"] == "quick":
-        return [(1, row["title"])]
-    return _plan_items(Path(row["path"]), _approved_plan(registry, row))
+        items = [(1, row["title"])]
+    else:
+        items = _plan_items(Path(row["path"]), _approved_plan(registry, row))
+    positions = {position for position, _ in items}
+    for entry in acceptance.criteria(row["details"].get("acceptance", {})):
+        if "item" in entry and entry["item"] not in positions:
+            raise ValueError("acceptance item missing from plan")
+    return items
 
 
 def _plan_items(root, plan):
@@ -138,6 +145,24 @@ def _materialize(db, task_id, items):
                    [(uuid4().hex, task_id, title, number) for number, title in items])
 
 
+def require_findings(db, task_id, proof):
+    for finding in db.execute("""SELECT id,status,severity FROM findings WHERE task_id=?
+                                AND (status IS NULL OR status NOT IN ('fixed','rejected'))""", (task_id,)):
+        if finding["status"] != "advisory":
+            raise ValueError("resolve open findings before advancing")
+        event = db.execute("""SELECT details FROM events WHERE task_id=? AND kind='verdict'
+            AND json_extract(details,'$.finding_id')=? ORDER BY id DESC LIMIT 1""",
+                           (task_id, finding["id"])).fetchone()
+        verdict = json.loads(event[0]) if event else {}
+        if (not proof or verdict.get("proof") != proof or verdict.get("verdict") != "advisory"
+                or finding["severity"] not in ("minor", "info")):
+            raise ValueError("stale advisory, resolve finding before advancing")
+
+
+def _has_advisory(db, task_id):
+    return db.execute("SELECT 1 FROM findings WHERE task_id=? AND status='advisory'", (task_id,)).fetchone()
+
+
 def _clear(db, task_id, run):
     dispatch.require_idle(db, task_id)
     verification.no_check(db, run)
@@ -156,15 +181,18 @@ def start(registry, task_id, owner, generation, step):
     items = _initial_items(registry, row) if step == "4" else None
     if step == "3":
         dispatch.plan_text(registry, row)
-    proof = verification.snapshot(registry, task_id) if step in REVIEWS + HANDOFF else None
+    tree = [] if step == "9" else None
+    proof = (verification.snapshot(registry, task_id, tree)
+             if step in REVIEWS + HANDOFF or _has_advisory(registry.db, task_id) else None)
     if step == "9":
-        implementation = _implementation(Path(row["path"]), proof)
+        implementation = _implementation(Path(row["path"]), proof, tree)
     event = {"step": step, "step_id": uuid4().hex}
     with life.guard(registry, task_id, owner, generation, kind="step_started", details=event,
                     expected_fingerprint=proof["fingerprint"] if proof else None) as (db, run):
         verification.unchanged(db, row)
         _clear(db, task_id, run)
-        if proof:
+        require_findings(db, task_id, proof)
+        if step in REVIEWS + HANDOFF:
             event["verification_id"] = verification.require_green(registry, proof)
         if mode == "eval" and step == "4":
             event["disposable"] = _decision(db, task_id, "disposable", ("confirmed",))
@@ -180,32 +208,49 @@ def start(registry, task_id, owner, generation, step):
         return event
 
 
-def _review(registry, row, active, proof):
+def review_coverage(registry, row, active, current, *, reused=None, source=usage._AUTO):
+    if source is usage._AUTO:
+        source = usage.observations(registry, row["task_id"])
     step = active["name"]
-    required = dispatch.REVIEW.get(step, ("bootstrap",) if step == "-1" else ())
-    if not required:
-        return
-    current = dispatch.inputs(registry, row)
-    if proof and any(current[key] != proof[key] for key in ("head", "fingerprint", "config")):
-        raise ValueError("changed review inputs")
-    if step == "3":
-        plan = dispatch.plan_id(registry, row)
-        required = [f"plan-review/{lens}" for lens in dispatch.PLAN_LENSES]
-    done = set()
-    hosts = set()
-    for job in registry.db.execute("""SELECT role,t3_task_id,details FROM agents
-                                    WHERE step_id=? AND status='completed'""", (active["id"],)):
+    plan = dispatch.plan_id(registry, row) if step == "3" else None
+    versioned = reviews.selected(registry, row)
+    done, hosts = set(), set()
+    for job in registry.db.execute("""SELECT * FROM agents WHERE step_id=? AND task_id=?
+                                    AND status='completed' ORDER BY rowid""", (active["id"], row["task_id"])):
         details = json.loads(job["details"])
-        if details["before"] != current:
+        if (details.get("before") != current
+                or usage.current_mismatch(registry, job, details.get("metrics", {}), source=source)
+                or versioned and not reviews.authenticated(registry.db, row, job, details)):
             continue
+        host = job["t3_task_id"]
         if step == "3":
-            host = job["t3_task_id"]
             if job["role"] != "plan-review" or details.get("plan_id") != plan or not host or host in hosts:
                 continue
             hosts.add(host)
             done.add(f"plan-review/{details.get('lens')}")
-        else:
+        elif job["role"] in dispatch.ROLES.get(step, ()) and host not in hosts:
+            hosts.add(host)
             done.add(job["role"])
+    if step == "5" and versioned:
+        for role in ("documentation", "simplification"):
+            if role not in done and reviews.carried(registry, row, active, current, role, source):
+                done.add(role)
+                if reused is not None:
+                    reused.append(role)
+    return done
+
+
+def _review(registry, row, active, proof, source):
+    step = active["name"]
+    required = dispatch.REVIEW.get(step, ("bootstrap",) if step == "-1" else ())
+    if not required:
+        return
+    current = dispatch.review_inputs(registry, row, proof) if proof else dispatch.inputs(registry, row)
+    if proof and any(current[key] != proof[key] for key in ("head", "fingerprint", "config")):
+        raise ValueError("changed review inputs")
+    if step == "3":
+        required = [f"plan-review/{lens}" for lens in dispatch.PLAN_LENSES]
+    done = review_coverage(registry, row, active, current, source=source)
     if missing := sorted(set(required) - done):
         raise ValueError("missing fresh read-only evidence: " + ", ".join(missing))
     if step == "3":
@@ -232,13 +277,13 @@ def _draft(registry, step, proof, verification_id):
     return draft["id"]
 
 
-def _implementation(root, proof):
+def _implementation(root, proof, tree):
     """Bind both the index and worktree, exempting only plain documentation."""
     index = workspace._git(root, "ls-files", "--stage", "-v", "-z")
     special = {os.fsdecode(record.split(b"\t", 1)[1]) for record in index.split(b"\0")[:-1]
                if not record.startswith(b"H 100644 ")}
     implementation = []
-    for name, digest in dispatch._tree(root):
+    for name, digest in tree:
         path = root / name
         doc = (name in ("README.md", "CHANGELOG.md", "CONTRIBUTING.md")
                or name.startswith("docs/") and path.suffix in (".md", ".rst"))
@@ -249,6 +294,15 @@ def _implementation(root, proof):
         implementation.append((name, digest))
     material = json.dumps([proof["head"], proof["config"], implementation])
     return hashlib.sha256(material.encode()).hexdigest()
+
+
+def require_accepted(db, task_id, proof):
+    accepted = db.execute("""SELECT fingerprint FROM verifications WHERE task_id=? AND id=(
+        SELECT json_extract(details,'$.verification_id') FROM events
+        WHERE task_id=? AND kind='accepted' ORDER BY id DESC LIMIT 1)""",
+                          (task_id, task_id)).fetchone()
+    if not accepted or accepted["fingerprint"] != proof["fingerprint"]:
+        raise ValueError("current tree must match the latest parent-accepted verification")
 
 
 def finish(registry, task_id, owner, generation, step, *, note):
@@ -267,21 +321,27 @@ def finish(registry, task_id, owner, generation, step, *, note):
         _pending_items(registry.db, task_id, _initial_items(registry, row))
     if step == "4" and row["mode"] != "quick":
         _approved_plan(registry, row)
-    proof = verification.snapshot(registry, task_id) if step != "-1" else None
+    tree = [] if step in HANDOFF or step == "8" and not terminal else None
+    proof = (verification.snapshot(registry, task_id, tree)
+             if step != "-1" or _has_advisory(registry.db, task_id) else None)
     if step in REVIEWS:
         verification.require_index(registry, current, proof)
-    reviewed = _review(registry, row, current, proof)
+    source = usage.observations(registry, task_id) if step in dispatch.REVIEW or step == "-1" else usage._AUTO
+    reviewed = _review(registry, row, current, proof, source)
     if step == "8" and not terminal:
-        details["implementation"] = _implementation(Path(row["path"]), proof)
+        details["implementation"] = _implementation(Path(row["path"]), proof, tree)
     if step in HANDOFF:
-        implementation = _implementation(Path(row["path"]), proof)
+        implementation = _implementation(Path(row["path"]), proof, tree)
     with life.guard(registry, task_id, owner, generation, kind="step_finished", details=details,
                     capture=True, finish=terminal,
                     expected_fingerprint=proof["fingerprint"] if proof else reviewed) as (db, run):
         verification.unchanged(db, row)
         _clear(db, task_id, run)
-        if proof:
-            details["verification_id"] = verification.require_green(registry, proof)
+        if terminal or step == "4":
+            usage.require_routes(registry, task_id, source=source)
+        require_findings(db, task_id, proof)
+        if step != "-1":
+            details["verification_id"] = verification.require_green(registry, proof, gate=terminal or step == "4")
         if step in HANDOFF:
             _handoff(db, row, history, implementation)
         if step == "10":
@@ -297,12 +357,7 @@ def finish(registry, task_id, owner, generation, step, *, note):
                            WHERE task_id=? AND status='pending' AND attempt=0""",
                            (time.time(), current["id"], safe_json(details), task_id))
             else:
-                accepted = db.execute("""SELECT fingerprint FROM verifications WHERE task_id=? AND id=(
-                    SELECT json_extract(details,'$.verification_id') FROM events
-                    WHERE task_id=? AND kind='accepted' ORDER BY id DESC LIMIT 1)""",
-                                      (task_id, task_id)).fetchone()
-                if not accepted or accepted["fingerprint"] != proof["fingerprint"]:
-                    raise ValueError("current tree must match the latest parent-accepted verification")
+                require_accepted(db, task_id, proof)
             if db.execute("""SELECT 1 FROM work_items WHERE task_id=? AND
                              (status!='accepted' OR accepted_at IS NULL)""", (task_id,)).fetchone():
                 raise ValueError("all work items must be parent-accepted")
@@ -343,10 +398,7 @@ def _stage_parent(db, step, database, until):
     thread, begin, end = sessions[0]
     if begin is None or begin > start or (end is not None and end < until):
         return {}  # The stage must fit within a single run.
-    if db.execute("""SELECT 1 FROM sessions s JOIN runs r ON r.id=s.run_id
-                     WHERE s.thread_id=? AND r.id!=? AND r.started_at<?
-                     AND (r.finished_at IS NULL OR r.finished_at>?)""",
-                  (thread, step["run_id"], until, start)).fetchone():
+    if not usage.unique_parent(db, step["run_id"], thread, start, until):
         return {}
     events = [dict(type="mark", ts=start, thread=thread, step=step["name"], run_id=step["run_id"]),
               dict(type="finished", ts=until)]
@@ -356,6 +408,28 @@ def _stage_parent(db, step, database, until):
     totals = usage.summarize(turns)
     return dict(input_tokens=totals["inputTokens"], output_tokens=totals["outputTokens"],
                 cached_tokens=totals["cachedInputTokens"])
+
+
+def _finding_groups(db, step):
+    groups = {}
+    for row in db.execute("""SELECT id,status,severity,json_extract(details,'$.duplicate_of') AS root
+                             FROM findings WHERE task_id=? AND json_extract(details,'$.step')=? ORDER BY rowid""",
+                          (step["task_id"], step["name"])):
+        root = row["root"] or row["id"]
+        group = groups.setdefault(root, dict(root=root, severity=row["severity"], members=[]))
+        if row["severity"] in SEVERITY and (group["severity"] not in SEVERITY
+                                           or SEVERITY.index(row["severity"]) > SEVERITY.index(group["severity"])):
+            group["severity"] = row["severity"]
+        group["members"].append(dict(id=row["id"], status=row["status"]))
+    return list(groups.values())
+
+
+def fix_groups(db, task_id):
+    groups = {}
+    for finding in db.execute("""SELECT id,path FROM findings WHERE task_id=? AND status='confirmed'
+            ORDER BY path,rowid""", (task_id,)):
+        groups.setdefault(finding["path"], []).append(finding["id"])
+    return [dict(path=path, findings=ids) for path, ids in groups.items()]
 
 
 def stage_report(registry, task_id, *, step=None, database=None):
@@ -399,18 +473,36 @@ def stage_report(registry, task_id, *, step=None, database=None):
                 duration_s=until-selected["started_at"],
                 agents=agents, child_usage=analytics._usage(agents),
                 parent_usage=analytics._usage(measurements.get(None, [{}])),
+                finding_groups=_finding_groups(registry.db, selected), fix_groups=fix_groups(registry.db, task_id),
                 decisions=_stage_decisions(registry.db, selected, details), **details)
 
 
-def finding(registry, task_id, owner, generation, *, severity, summary, agent_id=None, path=None, line=None):
-    if severity not in ("critical", "major", "minor", "info", "blocker"):
+def finding(registry, task_id, owner, generation, *, severity, summary, agent_id=None, path=None, line=None,
+            suggestion=False, duplicate_of=None):
+    if type(suggestion) is not bool or suggestion and severity not in ("minor", "info"):
+        raise ValueError("only low-risk findings can be suggestions")
+    if severity not in SEVERITY:
         raise ValueError("invalid finding severity")
     if line is not None and (type(line) is not int or line <= 0 or not path):
         raise ValueError("invalid finding line")
     if path:
         dispatch._paths(Path(life.state(registry.db, task_id)["path"]), [path])
-    event = dict(finding_id=uuid4().hex, severity=severity)
-    with life.guard(registry, task_id, owner, generation, kind="finding", details=event) as (db, _):
+    proof = verification.snapshot(registry, task_id) if suggestion else None
+    event = dict(finding_id=uuid4().hex, severity=severity, suggestion=suggestion, duplicate_of=duplicate_of)
+    if suggestion:
+        event["proof"] = proof
+    with life.guard(registry, task_id, owner, generation, kind="finding", details=event,
+                    expected_fingerprint=proof["fingerprint"] if proof else None) as (db, _):
+        if suggestion or duplicate_of is not None:
+            life.protect_acceptance(db, life.state(db, task_id))
+        if duplicate_of is not None:
+            target = db.execute("""SELECT severity,status,details FROM findings WHERE task_id=? AND id=?""",
+                                (task_id, duplicate_of)).fetchone()
+            if (not target or target["status"] not in ("open", "confirmed")
+                    or SEVERITY.index(severity) < SEVERITY.index(target["severity"])
+                    or json.loads(target["details"]).get("duplicate_of")
+                    or suggestion != json.loads(target["details"]).get("suggestion", False)):
+                raise ValueError("invalid duplicate root or severity downgrade")
         step = dispatch.active(db, task_id)
         if agent_id and not db.execute("SELECT 1 FROM agents WHERE id=? AND step_id=? AND status='completed'",
                                        (agent_id, step["id"])).fetchone():
@@ -418,20 +510,33 @@ def finding(registry, task_id, owner, generation, *, severity, summary, agent_id
         db.execute("""INSERT INTO findings(id,task_id,agent_id,severity,status,summary,path,line,details)
                       VALUES(?,?,?,?,'open',?,?,?,?)""",
                    (event["finding_id"], task_id, agent_id, severity, life._text(summary), path, line,
-                    safe_json({"step": step["name"]})))
+                    safe_json(dict(step=step["name"], suggestion=suggestion, duplicate_of=duplicate_of))))
         return event
 
 
 def verdict(registry, task_id, owner, generation, *, finding_id, verdict, reason):
-    if verdict not in ("confirmed", "rejected", "fixed"):
+    if verdict not in ("confirmed", "rejected", "fixed", "advisory"):
         raise ValueError("expected parent finding verdict")
     row = life.state(registry.db, task_id)
     event = dict(finding_id=finding_id, verdict=verdict, reason=life._text(reason))
-    proof = verification.snapshot(registry, task_id) if verdict == "fixed" else None
+    proof = verification.snapshot(registry, task_id) if verdict in ("fixed", "advisory") else None
     with life.guard(registry, task_id, owner, generation, kind="verdict", details=event,
                     expected_fingerprint=proof["fingerprint"] if proof else None) as (db, _):
         verification.unchanged(db, row)
-        if proof:
+        if verdict == "advisory":
+            dispatch.require_idle(db, task_id)
+            verification.no_check(db, row["run_id"])
+            opened = db.execute("""SELECT e.details FROM events e JOIN findings f
+                ON e.task_id=f.task_id AND json_extract(e.details,'$.finding_id')=f.id
+                WHERE e.kind='finding' AND f.task_id=? AND f.id=? AND f.status='open'
+                AND f.severity IN ('minor','info') AND f.severity=json_extract(e.details,'$.severity')""",
+                                (task_id, finding_id)).fetchone()
+            original = json.loads(opened[0]) if opened else {}
+            if (original.get("suggestion") is not True or original.get("proof") != proof
+                    or proof["layers"] != verification._current_layers(db, row)):
+                raise ValueError("advisory requires a new low-risk suggestion on current inputs")
+            event["proof"] = proof
+        if verdict == "fixed":
             dispatch.require_idle(db, task_id)
             event["verification_id"] = verification.require_green(registry, proof)
             started = _event_id(db, task_id, "check_started", "verification_id", event["verification_id"])
@@ -446,7 +551,7 @@ def verdict(registry, task_id, owner, generation, *, finding_id, verdict, reason
                     (task_id, started, finding_id, task_id)).fetchone():
                 raise ValueError("full verification must start after the finding, confirmation and repairs")
         changed = db.execute("""UPDATE findings SET status=? WHERE id=? AND task_id=?
-                              AND status IN ('open','confirmed')""", (verdict, finding_id, task_id))
+                              AND status IN ('open','confirmed','advisory')""", (verdict, finding_id, task_id))
         if not changed.rowcount:
             raise ValueError("expected open finding")
         db.execute("INSERT INTO decisions(id,task_id,finding_id,verdict,reason,details) VALUES(?,?,?,?,?,?)",
@@ -471,5 +576,7 @@ def bump(registry, task_id, owner, generation, *, counter, reason):
     event = {"counter": counter, "reason": life._text(reason)}
     with life.guard(registry, task_id, owner, generation, kind="counter", details=event) as (db, _):
         step = dispatch.active(db, task_id)
+        if counter == "review_rounds" and reviews.cosmetic_only(db, step):
+            raise ValueError("cosmetic suggestions do not require a review round")
         n = _increment(db, step, counter)
         return dict(event, step=step["name"], value=n, limit=COUNTERS[counter])

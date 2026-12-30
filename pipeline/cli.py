@@ -6,9 +6,9 @@ from pathlib import Path
 import sqlite3
 import sys
 
-from . import operator_commands, task_commands, workflow, workflow_commands
+from . import guidance, operator_commands, task_commands, workflow, workflow_commands
 from .privacy import redact, safe_json
-from .registry import Registry, default_home, validate_profile
+from .registry import Registry, default_home, profiles, validate_profile
 
 
 class Parser(argparse.ArgumentParser):
@@ -34,6 +34,8 @@ def execute(args):
     if args.command == "new" and args.mode not in workflow.ORDERS:
         raise ValueError("unsupported workflow mode")
     validate_profile(args.profile)
+    if args.command == "providers" or getattr(args, "action", None) == "mutate":
+        return args.handler(None, args)
     target = args.home or default_home()
     home = target.expanduser().resolve()
     if any((folder / ".git").exists() for folder in (home, *home.parents)):
@@ -42,6 +44,13 @@ def execute(args):
         path = args.path.expanduser().resolve()
         if home.is_relative_to(path) or path.is_relative_to(home):
             raise ValueError("registry and project paths must be separate")
+    if args.command == "profiles":
+        return profiles(target, args.profile)
+    if args.command in ("next", "reconcile"):
+        with guidance.readonly(target, args.profile) as registry:
+            return args.handler(registry, args)
+    if args.command == "metering":
+        args.readonly = args.consent == "status"
     if args.command == "resume":
         args.readonly = not any(hasattr(args, key) for key in args.takeover_options)
     if (args.command in ("resume", "recover", "tasks", "imports") and args.readonly
@@ -64,7 +73,7 @@ def main(argv=None):
         print(safe_json(result))
         if (args.command == "doctor" and not result["ok"]
                 or args.command == "verify" and result["status"] in ("fail", "stale")
-                or getattr(args, "action", None) == "run" and result["success"] is not True):
+                or getattr(args, "action", None) in ("run", "suite", "mutate") and result["success"] is not True):
             return 1
         return 0
     except (ValueError, OSError, sqlite3.Error, TypeError, OverflowError, RuntimeError) as exc:

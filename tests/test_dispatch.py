@@ -2,7 +2,7 @@
 import json
 from unittest.mock import patch
 
-from pipeline import dispatch, lifecycle as life, recovery, verification, workflow
+from pipeline import cli, dispatch, guidance, lifecycle as life, recovery, verification, workflow, workspace
 from tests.test_lifecycle import Fixture
 from tests.test_t3 import capabilities, settled, task
 
@@ -69,6 +69,30 @@ class DispatchTests(PipelineFixture):
         self.begin("4")
         return self.reserve()
 
+    def test_generated_quick_scan_counts_at_the_same_boundaries(self):
+        for number in range(498):
+            (self.root / f"file-{number}").write_text(str(number))
+        self.git("add", ".")
+        self.git("commit", "-qm", "500 files")
+        self.run_task()
+        self.begin("4")
+        counts = []
+        def measure(fn, *args, **kwargs):
+            with (patch.object(workspace, "_git", wraps=workspace._git) as git,
+                  patch.object(workspace, "_content", wraps=workspace._content) as reads):
+                result = fn(*args, **kwargs)
+                counts.append((git.call_count, reads.call_count))
+                return result
+
+        job = measure(self.reserve)
+        self.file.write_text("fresh")
+        self.assertEqual(measure(self.report, job)["status"], "completed")
+        self.assertTrue(measure(self.invoke, verification.verify)["green"])
+        measure(self.invoke, verification.accept, item_id=job["item_id"], reason="inspected")
+        # Original checkout: (7,1000), (7,1000), (15,1500), (12,1500).
+        # Verify still needs distinct before, start-guard and post-command scans.
+        self.assertEqual(counts, [(3, 500), (5, 500), (11, 1500), (8, 1000)])
+
     def test_pending_survives_interruption_before_host_id(self):
         job = self.quick()
         self.assertFalse(self.db.in_transaction)
@@ -88,6 +112,31 @@ class DispatchTests(PipelineFixture):
         next_job = self.reserve()
         self.assertNotEqual(job["request_id"], next_job["request_id"])
         self.assertEqual(next_job["attempt"], 2)
+        self.assertEqual(next_job["launch"]["runtimeMode"], "auto")
+        self.assertEqual(next_job["launch"]["interactionMode"], "default")
+        self.assertEqual(next_job["files"], ["source"])
+
+    def test_cli_dispatch_requires_auto_before_reservation(self):
+        self.run_task("full")
+        self.begin("0")
+        parser = cli.parser()
+        catalog = capabilities()
+        args = ["--home", str(self.product), "dispatch", *self.flags, "--host-workspace", str(self.root),
+                "--role", "research", "--capabilities"]
+        for flag in ("--no-auto", "--full-access"):
+            with self.assertRaises(ValueError):
+                parser.parse_args([*args, json.dumps(catalog), flag])
+        catalog["providers"][1]["runtimeModes"] = []
+        with self.assertRaisesRegex(ValueError, "auto runtime"):
+            cli.execute(parser.parse_args([*args, json.dumps(catalog)]))
+        self.assertFalse(self.db.execute("SELECT 1 FROM agents").fetchone())
+        catalog["providers"][1]["runtimeModes"] = ["auto"]
+        job = cli.execute(parser.parse_args([*args, json.dumps(catalog)]))
+        self.assertEqual(job["attempt"], 1)
+        self.assertEqual(job["launch"]["runtimeMode"], "auto")
+        self.assertEqual(job["launch"]["interactionMode"], "plan")
+        self.assertEqual(job["access"], "read-only")
+        self.assertEqual(job["files"], [])
 
     def test_conflicting_or_unsettled_receipts_leave_reservation_live(self):
         job = self.quick()
@@ -117,6 +166,88 @@ class DispatchTests(PipelineFixture):
         self.assertFalse(self.db.execute("SELECT 1 FROM usage").fetchone())
         self.assertEqual(self.report(job, host=host)["status"], "completed")
 
+    def test_legacy_host_route_conflict_cannot_record_or_replay(self):
+        job = self.quick()
+        target = job["launch"]["target"]
+        host = dict(taskId="native")
+        for replay in (False, True):
+            for conflict in (dict(executedModel="foreign"), dict(target, model="other"),
+                             dict(observed=dict(target, executedModel="foreign"))):
+                with self.subTest(replay=replay, conflict=conflict), self.assertRaisesRegex(ValueError, "routes"):
+                    self.report(job, host={**host, **conflict})
+            result = self.report(job, host=host)
+            self.assertEqual(result["status"], "completed")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM events WHERE kind='agent_result'").fetchone()[0], 1)
+
+    def test_resume_and_adoption_check_original_writer_mode_even_on_saved_proof(self):
+        job = self.quick()
+        proof = settled(taskId="native", request_id=job["request_id"], source="T3", interactionMode="plan")
+        with self.assertRaisesRegex(ValueError, "access mismatch"):
+            self.report(job, host=dict(taskId="native", interactionMode="plan"))
+        self.invoke(life.pause, reason="switch")
+        with self.assertRaisesRegex(ValueError, "access mismatch"):
+            recovery.resume(self.registry, self.task, "two", 1, jobs=[proof])
+        self.assertEqual(self.db.execute("SELECT status FROM agents").fetchone()[0], "dispatch_pending")
+        original = life._record
+
+        def legacy(registry, db, row, kind, details, current=None):
+            if kind == "resume":
+                details = dict(details, jobs=[proof])
+            original(registry, db, row, kind, details, current)
+
+        with patch.object(life, "_record", legacy):
+            recovery.resume(self.registry, self.task, "two", 1, jobs=[dict(proof, interactionMode="default")])
+        self.identity = self.task, "two", 2
+        self.assertFalse(dispatch._adoptable(self.registry, self.task, job["request_id"], None))
+        with self.assertRaisesRegex(ValueError, "missing completed host"):
+            self.report(job, host=dict(taskId="native"), adopt=True)
+
+    def test_read_only_changed_files_cannot_record_resume_or_adopt(self):
+        self.run_task("full")
+        self.begin("-1")
+        job = self.reserve("bootstrap")
+        for adopt in (False, True):
+            if adopt:
+                proof = settled(taskId="native", request_id=job["request_id"], source="host")
+                self.invoke(life.pause, reason="switch")
+                with self.assertRaisesRegex(ValueError, "read-only"):
+                    recovery.resume(self.registry, self.task, "two", 1, jobs=[dict(proof, changedFiles=["source"])])
+                recovery.resume(self.registry, self.task, "two", 1, jobs=[dict(proof, changedFiles=[])])
+                self.identity = self.task, "two", 2
+            for files in (["source"], None, {}, ""):
+                with self.subTest(adopt=adopt, files=files), self.assertRaisesRegex(ValueError, "read-only"):
+                    self.report(job, host=dict(taskId="native", changedFiles=files), adopt=adopt)
+        self.assertEqual(self.db.execute("SELECT status FROM agents").fetchone()[0], "stopped")
+
+    def test_versioned_research_cannot_be_adopted_after_takeover(self):
+        self.run_task("full", review_policy="standard")
+        self.begin("0")
+        job = self.reserve("research")
+        proof = settled(taskId="native", request_id=job["request_id"], source="host")
+        self.assertEqual(self.resume([proof])["next_action"], "discard")
+        self.assertEqual(guidance.next_action(self.registry, self.task)["next_action"], "discard")
+        with self.assertRaisesRegex(ValueError, "missing completed host"):
+            self.report(job, host=dict(taskId="native"), adopt=True)
+        self.assertEqual(self.db.execute("SELECT status FROM agents").fetchone()[0], "stopped")
+        self.discard(job)
+        self.assertEqual(self.report(self.reserve("research"))["status"], "completed")
+
+    def test_legacy_research_with_unchanged_inputs_remains_adoptable(self):
+        record = life._record
+
+        def legacy(registry, db, row, kind, details, current=None):
+            if kind == "new":
+                details.pop("review_policy")
+            record(registry, db, row, kind, details, current)
+
+        with patch.object(life, "_record", legacy):
+            self.run_task("full")
+        self.begin("0")
+        job = self.reserve("research")
+        proof = settled(taskId="native", request_id=job["request_id"], source="host")
+        self.assertEqual(self.resume([proof])["next_action"], "adopt_or_discard")
+        self.assertEqual(self.report(job, host=dict(taskId="native"), adopt=True)["status"], "completed")
+
     def test_incomplete_receipts_cannot_record_or_adopt(self):
         job = self.quick()
         host = settled(taskId="native", latestTerminalStatus="completed")
@@ -133,6 +264,8 @@ class DispatchTests(PipelineFixture):
             self.assertEqual(self.db.execute("SELECT status FROM agents").fetchone()[0],
                              "stopped" if adopt else "dispatch_pending")
             self.assertFalse(self.db.execute("SELECT 1 FROM usage").fetchone())
+        with self.assertRaisesRegex(ValueError, "access mismatch"):
+            self.report(job, host=dict(host, interactionMode="plan"), adopt=True)
         self.assertEqual(self.report(job, host=host, adopt=True)["status"], "completed")
 
     def test_native_run_ids_bind_and_cannot_change_on_adoption(self):
@@ -599,3 +732,33 @@ class DispatchTests(PipelineFixture):
         self.begin("4")
         item, = dispatch.ready(self.registry, self.task)
         self.assertEqual(self.reserve(item=item["item_id"])["files"], ["source"])
+
+    def test_progress_and_retry_backoff_require_changed_evidence(self):
+        job = self.quick(budgets={"max_retries": 4})
+        self.assertEqual(self.report(job, "failed", metrics={"toolsWithoutEdits": 30})["progress"],
+                         "check_progress")
+        self.discard(job)
+        again = self.reserve()
+        self.assertEqual(self.report(again, "failed", metrics={"tools": 100})["progress"], "reassess")
+        self.discard(again)
+        options = dict(role="fixer", item_id=job["item_id"], files=["source"], capabilities=capabilities())
+        with self.assertRaisesRegex(ValueError, "blocker"):
+            self.invoke(dispatch.reserve, **options, retry_reason="just try again")
+        self.file.write_text("new evidence")
+        with self.assertRaisesRegex(ValueError, "blocker"):
+            self.invoke(dispatch.reserve, **options)
+        changed = self.invoke(dispatch.reserve, **options, retry_reason="corrected input")
+        stopped = self.report(changed, metrics={"repeats": 5})
+        self.assertEqual((stopped["progress"], stopped["status"]), ("stop", "failed"))
+        self.discard(changed)
+        with self.assertRaisesRegex(ValueError, "blocker"):
+            self.reserve()
+
+    def test_invalid_cache_cannot_create_or_release_usage(self):
+        job = self.quick()
+        for metrics in (dict(inputTokens=1, cachedInputTokens=2), dict(cachedInputTokens=1),
+                        dict(outputTokens=True), dict(inputTokens=-1)):
+            with self.assertRaisesRegex(ValueError, "measurements"):
+                self.report(job, metrics=metrics)
+        self.assertFalse(self.db.execute("SELECT 1 FROM usage").fetchone())
+        self.assertEqual(self.db.execute("SELECT status FROM agents").fetchone()[0], "dispatch_pending")
