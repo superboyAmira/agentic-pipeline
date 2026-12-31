@@ -30,7 +30,7 @@ def parser():
     return root
 
 
-def execute(args):
+def execute(args, *, before_serve=None):
     if args.command == "new" and args.mode not in workflow.ORDERS:
         raise ValueError("unsupported workflow mode")
     validate_profile(args.profile)
@@ -46,6 +46,16 @@ def execute(args):
             raise ValueError("registry and project paths must be separate")
     if args.command == "profiles":
         return profiles(target, args.profile)
+    if args.command == "serve":
+        from . import server
+        if before_serve:
+            before_serve()
+        config = args.config
+        if config is None and args.home is None:
+            default = Path.home() / ".config/agentic-pipeline/dashboard.json"
+            if default.exists():
+                config = default
+        return server.serve(target, args.profile, args.port, config)
     if args.command in ("next", "reconcile", "execution", "preview-group"):
         with guidance.readonly(target, args.profile) as registry:
             return args.handler(registry, args)
@@ -66,10 +76,10 @@ def execute(args):
         return args.handler(registry, args)
 
 
-def main(argv=None):
+def main(argv=None, *, before_serve=None):
     try:
         args = parser().parse_args(argv)
-        result = execute(args)
+        result = execute(args, before_serve=before_serve)
         print(safe_json(result))
         if (args.command == "doctor" and not result["ok"]
                 or args.command in ("verify", "integrate") and result["status"] in ("fail", "stale")

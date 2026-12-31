@@ -2,10 +2,13 @@
 import argparse
 import fcntl
 import hashlib
+from http.client import HTTPConnection, HTTPException
 from io import BytesIO
 import json
 import os
 from pathlib import Path
+import plistlib
+import pwd
 import re
 import shlex
 import sqlite3
@@ -13,16 +16,18 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 
 
 SOURCE = Path(__file__).resolve().parent
 NAME = "agentic-pipeline"
+LABEL = "local.agentic-pipeline.dashboard"
 MODULES = (
     "__init__", "__main__", "acceptance", "analytics", "artifacts", "batch", "budgets", "checks", "cli",
     "config", "dashboard", "dispatch", "evals", "execution", "guidance", "integration", "legacy", "lifecycle", "mutations",
     "operations", "operator_commands", "patches", "policy", "privacy", "receipts", "recovery", "registry",
-    "review_packet", "reviews", "routing", "settings", "t3",
+    "review_packet", "reviews", "routing", "server", "settings", "t3", "web_ui",
     "task_commands", "usage", "verification", "workflow", "workflow_commands", "workspace",
 )
 DOCS = ("SKILL.md", "workflow.md", "roles.md", "recovery.md")
@@ -39,7 +44,7 @@ lock = os.open(Path.home(), os.O_RDONLY | os.O_DIRECTORY)
 fcntl.flock(lock, fcntl.LOCK_SH)
 sys.path.insert(0, str(Path(sys.argv.pop(1)).resolve(strict=True).with_name("pipeline.zip")))
 from pipeline.cli import main
-sys.exit(main())
+sys.exit(main(before_serve=lambda: os.close(lock)))
 ' "$0" "$@"
 """.encode()
 
@@ -246,6 +251,7 @@ def install(action, home, registry_homes=()):
     new_root = not os.path.lexists(root)
     current, previous = inspect_install(root, links)
     if action == "uninstall":
+        dashboard_agent(home, "uninstall")
         if not new_root:
             uninstall(root, links)
         return "Uninstalled. Profiles, checkouts and settings retained."
@@ -299,6 +305,87 @@ def install(action, home, registry_homes=()):
     return f"Active release: {dest}\nCLI: {cli}\nT3 Codex skill: {skill}"
 
 
+def launchctl(*args, check=True):
+    return subprocess.run(["/bin/launchctl", *args], check=check, capture_output=True, text=True, timeout=15)
+
+
+def dashboard_agent(home, action):
+    """Leave disposable HOME installations and foreign login jobs alone."""
+    if sys.platform != "darwin" or home != Path(pwd.getpwuid(os.getuid()).pw_dir):
+        return
+    domain = f"gui/{os.getuid()}"
+    target = f"{domain}/{LABEL}"
+    folder = home / "Library/LaunchAgents"
+    path = folder / (LABEL + ".plist")
+    cli = home / ".local/bin" / NAME
+    plist = plistlib.dumps(dict(Label=LABEL, ProgramArguments=[str(cli), "serve"],
+                               RunAtLoad=True, KeepAlive=True, ThrottleInterval=10))
+    for parent in (folder.parent, folder):
+        if os.path.lexists(parent):
+            directory(parent)
+    exists = os.path.lexists(path)
+    if exists and regular(path) != plist:
+        raise ValueError(f"refusing to modify unrelated LaunchAgent: {path}")
+    if action == "uninstall" and not exists:
+        return
+    online = launchctl("print", domain, check=False).returncode == 0
+    job = launchctl("print", target, check=False) if online else None
+    loaded = job is not None and job.returncode == 0
+    if loaded and (not exists or not any(line.strip() == f"path = {path}" for line in job.stdout.splitlines())):
+        raise ValueError(f"LaunchAgent label already in use: {LABEL}")
+    if action == "preflight":
+        return
+    if action != "uninstall":
+        with zipfile.ZipFile(cli.resolve().with_name("pipeline.zip")) as archive:
+            if "pipeline/server.py" not in archive.namelist():
+                if action == "check":
+                    return
+                action = "uninstall"  # Rollback to a release without the server.
+    if action == "check":
+        if not exists or (online and not loaded):
+            raise ValueError("dashboard LaunchAgent missing, run ./install.sh update")
+    else:
+        if action == "uninstall":
+            if loaded:
+                launchctl("bootout", target)
+            path.unlink(missing_ok=True)
+            return
+        if not exists:
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with path.open("xb") as stream:
+                stream.write(plist)
+        if loaded:
+            # The stable CLI link follows current. Avoid racing an asynchronous bootout.
+            launchctl("kickstart", "-k", target)
+        elif online:
+            launchctl("bootstrap", domain, str(path))
+    if not online:
+        print("Dashboard configured for next macOS login.")
+        return
+    return target
+
+
+def dashboard_ready(target):
+    # Wait only after releasing the installer lock required by the CLI launcher.
+    deadline = time.monotonic() + 20  # Allow one launchd throttle interval.
+    while time.monotonic() < deadline:
+        conn = HTTPConnection("127.0.0.1", 8765, timeout=1)
+        try:
+            info = launchctl("print", target, check=False).stdout
+            pid = re.search(r"(?m)^\s*pid = (\d+)$", info)
+            if pid:
+                conn.request("GET", "/health")
+                response = conn.getresponse()
+                if response.status == 200 and response.read(64) == f"agentic-pipeline {pid[1]}".encode():
+                    return "Dashboard: http://127.0.0.1:8765/"
+        except (OSError, HTTPException):
+            pass
+        finally:
+            conn.close()
+        time.sleep(0.2)
+    raise ValueError("dashboard did not start, check port 8765 and " + target)
+
+
 def main():
     parser = argparse.ArgumentParser(prog="install.sh", description=__doc__)
     parser.add_argument("action", nargs="?", default="install",
@@ -319,9 +406,14 @@ def main():
         fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            print(install(args.action, home.resolve(strict=True), args.registry_home))
+            home = home.resolve(strict=True)
+            dashboard_agent(home, "preflight")
+            print(install(args.action, home, args.registry_home))
+            target = dashboard_agent(home, args.action) if args.action != "uninstall" else None
         finally:
             os.close(fd)
+        if target:
+            print(dashboard_ready(target))
     except (ImportError, OSError, ValueError, SyntaxError, sqlite3.Error, subprocess.SubprocessError) as exc:
         parser.error(str(exc))
 

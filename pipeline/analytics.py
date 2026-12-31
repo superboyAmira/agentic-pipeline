@@ -432,10 +432,13 @@ def _aggregate(tasks, children, parents):
                 **{key: _total(tasks, key) for key in ("elapsed_s", "active_s", "wait_s")})
 
 
-def stats(registry, task_id=None, database=None):
+def stats(registry, task_id=None, database=None, *, stored_only=False):
+    """Repeated dashboard polls use persisted measurements, without a T3 database scan."""
     db = registry.db
     selected = tasks(registry, task_id=task_id)
-    source = usage.observations(registry, task_id, database=database)
+    if stored_only and database is not None:
+        raise ValueError("stored metrics cannot include a projection")
+    source = None if stored_only else usage.observations(registry, task_id, database=database)
     children = _agents(registry, task_id, source, database is not None)
     automatic = source if database is None else None
     advisory = source if database is not None else None

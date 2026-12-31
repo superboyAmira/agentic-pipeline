@@ -8,8 +8,8 @@ first unfinished step. The CLI stores its state outside managed repositories.
 ## Install for T3 Code
 
 Use a trusted checkout on macOS with Bash, Git and Python 3.11+ including
-SQLite with JSON and `unixepoch()` support. No Python packages or daemon
-are required.
+SQLite with JSON and `unixepoch()` support. No third-party Python packages
+are required. Installation also starts a [local analytics dashboard](#local-analytics).
 
 ```bash
 ./install.sh
@@ -166,6 +166,7 @@ Keep secrets and transcripts out of inputs. Pattern-based redaction has limits.
 | `ap doctor`, `ap backup` | Check integrity or back up SQLite |
 | `ap stats`, `ap stats AL-007`, `ap stage-report AL-007` | Inspect usage and coverage. Task operations include native writer and reviewer peak, overlap, permission waits and local phase durations. Missing measurements stay unknown |
 | `ap dashboard` | Write a private offline HTML snapshot and return its path |
+| `ap serve --port 8766` | Run an additional local dashboard for the selected profile in the foreground |
 | `ap import "$repo"`, `ap imports list` | Quarantine bounded legacy evidence for manual reconciliation. Originals stay in place |
 | `ap evals --help` | Record and compare offline cases in disposable clones |
 
@@ -174,6 +175,41 @@ Protect artifacts and source separately from database backups. An authorized
 UTF-8 files. Sensitive or unsupported content can cause rejection. Check for
 ignored and hidden changes separately. Import grants no ownership. There is
 no automatic restore or deletion of working files.
+
+## Local analytics
+
+Open [the dashboard](http://127.0.0.1:8765/) after installation. On a Mac with
+an active GUI session, install and update start or restart the user's
+`local.agentic-pipeline.dashboard` LaunchAgent. It runs again at login.
+`./install.sh check` verifies the running service. Without a GUI session the
+agent starts at the next login. Disposable HOME installs skip registration.
+Uninstall removes the agent and retains data and dashboard settings.
+
+The service listens only on IPv4 loopback. Local processes can read this
+dashboard without signing in. It shows the `personal` profile by default.
+The browser refreshes every five seconds from read-only registry snapshots.
+The server never scans T3 history. Missing measurements remain unknown.
+Expand a task for its stages, child runs and peak writer and reviewer counts.
+The model table groups confirmed measurements and labels unattributed runs.
+
+To include other product roots from the same profile or set estimated rates,
+create `~/.config/agentic-pipeline/dashboard.json` with permissions `0600`.
+Both fields are optional. Replace the example paths, model ID and illustrative
+USD rates per million tokens with your own.
+
+```json
+{
+  "homes": {"trial": "/absolute/path/to/product"},
+  "rates": {"example-model": {"input": 2, "cached": 0.5, "output": 4}}
+}
+```
+
+Use the same directory as `--home`, above the profile. The default root
+remains included. Estimates apply only to runs without recorded cost.
+Omit `cached` to price all input equally. Otherwise the cached count must
+be known. After creating the file, run `./install.sh update` to restart
+the agent. Changes to an existing file take effect at the next refresh.
+For a separate instance use `ap serve --port 8766 --config /absolute/path/to/config.json`.
 
 ## Components and development
 
@@ -186,7 +222,7 @@ no automatic restore or deletion of working files.
 | Step 4 groups | [Execution policy](pipeline/execution.py), [isolated patches](pipeline/patches.py), [integration](pipeline/integration.py) |
 | Review and measurement | [Review packets](pipeline/review_packet.py), [operations](pipeline/operations.py) |
 | Verification | [Configuration](pipeline/config.py), [policy](pipeline/policy.py), [checks](pipeline/checks.py), [evidence](pipeline/verification.py) |
-| Reports and migration | [Analytics](pipeline/analytics.py), [dashboard](pipeline/dashboard.py), [evals](pipeline/evals.py), [import](pipeline/legacy.py) |
+| Reports and migration | [Analytics](pipeline/analytics.py), [offline dashboard](pipeline/dashboard.py), [local server](pipeline/server.py), [web UI](pipeline/web_ui.py), [evals](pipeline/evals.py), [import](pipeline/legacy.py) |
 
 See the [execution modes plan](docs/plans/20261230-execution-modes.md)
 and [execution validation results](docs/execution-validation.md).
