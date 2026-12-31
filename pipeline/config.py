@@ -8,6 +8,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from . import acceptance, policy
+from .privacy import sensitive_name
 
 
 _MAKE_RULE = re.compile(r"^([A-Za-z0-9_./-][A-Za-z0-9_./ -]*?)\s*::?(?![:=])")
@@ -290,6 +291,17 @@ def _instructions(root: Path) -> dict:
     return result
 
 
+def _protected_inputs(step):
+    names = step["protected_inputs"]
+    if (not isinstance(names, list) or not 1 <= len(names) <= 256
+            or any(not isinstance(name, str) or not name.isprintable() or name != str(Path(name))
+                   or Path(name).is_absolute() or ".." in Path(name).parts
+                   or any(sensitive_name(part) for part in Path(name).parts) for name in names)
+            or len(set(names)) != len(names)):
+        raise ValueError("invalid protected verification inputs")
+    return names
+
+
 def _layer(source, label: str) -> dict:
     if source is None:
         return {}
@@ -327,6 +339,9 @@ def _layer(source, label: str) -> dict:
                 if step.get("optional"):
                     raise ValueError("inventory requires a mandatory check")
                 acceptance.validate_inventory(step["inventory"])
+                if "protected_inputs" in step:
+                    fields.add("protected_inputs")
+                    _protected_inputs(step)
             if step.keys() - fields:
                 raise ValueError(f"unsupported settings for {name}")
             if name in seen:
@@ -721,6 +736,31 @@ def _script_inputs(root, commands):
 INVENTORY_PIN = hashlib.sha256(b"project.inventory.v1").hexdigest()
 
 
+def protected_digest(root, step):
+    """Bind a named inventory to its scripts and explicitly listed test sources and data."""
+    files = []
+    for name in _protected_inputs(step):
+        path = _relative(root, root, name)
+        if not path.is_file():
+            raise ValueError("missing protected verification input")
+        try:
+            with path.open("rb") as source:
+                files.append((name, hashlib.file_digest(source, "sha256").hexdigest()))
+        except OSError as exc:
+            raise ValueError("cannot read protected verification input") from exc
+    scripts = sorted(set(_script_inputs(root, [step["cmd"]])))
+    binding = ("protected_inputs", step["name"], step["cmd"], sorted(files), scripts)
+    return hashlib.sha256(json.dumps(binding).encode()).hexdigest()
+
+
+def protected_digests(root, steps):
+    return {s["name"]: protected_digest(root, s) for s in steps if "protected_inputs" in s}
+
+
+def check_pins(cfg):
+    return sorted(set(inventory_pins(cfg["steps"])).union(cfg.get("protected_digests", {}).values()))
+
+
 def inventory_pins(steps):
     """Pin individual cases so adding coverage does not relax a previous requirement."""
     inputs = set()
@@ -742,7 +782,7 @@ def _step_pin(step):
     return hashlib.sha256(json.dumps(("step", step["name"], step["cmd"])).encode()).hexdigest()
 
 
-def _requirements(root, repo, hashes):
+def _requirements(root, repo, hashes, protected=None):
     """Persist only digests, comparing individual requirements to allow additions."""
     steps = [step for step in repo.get("steps", []) if not step.get("optional")]
     inputs = [("blocking", step["name"]) for step in steps if step.get("blocking")]
@@ -751,7 +791,9 @@ def _requirements(root, repo, hashes):
     inputs.extend(("ci", name, digest) for name, digest in hashes.items())
     inputs.extend(_script_inputs(root, (step["cmd"] for step in steps)))
     pins = {hashlib.sha256(json.dumps(item).encode()).hexdigest() for item in inputs}
-    return sorted(pins.union(map(_step_pin, steps), inventory_pins(steps)))
+    if protected is None:
+        protected = protected_digests(root, steps)
+    return sorted(pins.union(map(_step_pin, steps), inventory_pins(steps), protected.values()))
 
 
 def verification_requirements(root: Path) -> list:
@@ -819,13 +861,18 @@ def resolve_config(root: Path, *, local=None, company=None, global_config=None,
     if missing := required - checks:
         raise ValueError(f"missing required checks: {sorted(missing)}")
     cfg["required_steps"] = sorted(required)
+    digests = protected_digests(root, cfg["steps"])
+    if digests:
+        cfg["protected_digests"] = digests
     if acceptance_names:
         protected = task.get("steps", []) + list(pinned_steps)
         frozen = set(baseline or ())
         cfg["acceptance_steps"] = [s["name"] for s in cfg["steps"]
                                    if s["name"] in acceptance_names and not s.get("optional")
-                                   and (s in protected or _step_pin(s) in frozen)]
-    requirements = _requirements(root, repo, hashes)
+                                   and (s in protected or _step_pin(s) in frozen
+                                        and ("protected_inputs" not in s or digests[s["name"]] in frozen))]
+    repo_digests = {s["name"]: digests[s["name"]] for s in repo.get("steps", []) if "protected_inputs" in s}
+    requirements = _requirements(root, repo, hashes, repo_digests)
     if baseline is not None and not set(baseline).issubset(requirements):
         raise ValueError("mandatory repository verification inputs changed")
     # Local and optional checks need the same preflight, but cannot satisfy a repository pin.

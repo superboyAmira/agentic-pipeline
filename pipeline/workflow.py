@@ -183,7 +183,7 @@ def start(registry, task_id, owner, generation, step):
         dispatch.plan_text(registry, row)
     tree = [] if step == "9" else None
     proof = (verification.snapshot(registry, task_id, tree)
-             if step in REVIEWS + HANDOFF or _has_advisory(registry.db, task_id) else None)
+             if step in ("4.5",) + REVIEWS + HANDOFF or _has_advisory(registry.db, task_id) else None)
     if step == "9":
         implementation = _implementation(Path(row["path"]), proof, tree)
     event = {"step": step, "step_id": uuid4().hex}
@@ -192,6 +192,12 @@ def start(registry, task_id, owner, generation, step):
         verification.unchanged(db, row)
         _clear(db, task_id, run)
         require_findings(db, task_id, proof)
+        if step == "4.5":
+            accepted = json.loads(history[-1]["details"])["verification_id"]
+            verified = db.execute("SELECT fingerprint,head FROM verifications WHERE task_id=? AND id=?",
+                                  (task_id, accepted)).fetchone()
+            if not verified or tuple(verified) != (proof["fingerprint"], proof["head"]):
+                raise ValueError("current tree must match the latest parent-accepted verification")
         if step in REVIEWS + HANDOFF:
             event["verification_id"] = verification.require_green(registry, proof)
         if mode == "eval" and step == "4":

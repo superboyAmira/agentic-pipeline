@@ -5,7 +5,9 @@ import sqlite3
 from io import StringIO
 from unittest.mock import patch
 
-from pipeline import cli, dispatch, lifecycle, receipts, routing
+from pipeline import (analytics, budgets, cli, dispatch, guidance, lifecycle, receipts, recovery, routing,
+                      usage, verification, workflow)
+from tests.legacy_execution import start_legacy
 from tests.test_dispatch import PipelineFixture
 from tests.test_t3 import capabilities, custom_catalog, settled, task
 
@@ -15,6 +17,288 @@ def consent(role="implementer", primary="astra", fallback="flash"):
 
 
 class RouteTests(PipelineFixture):
+    def neon(self, role):
+        catalog = capabilities()
+        catalog["providers"].append(dict(
+            providerInstanceId="antigravity", driverKind="antigravity", canRunChildTask=True,
+            canRunCrossProviderChildTask=True, runtimeModes=["auto"], models=[
+                dict(id="gemini-4-neon", options=[dict(id="thought_level", values=["high"])])]))
+        neon = dict(providerInstanceId="antigravity", model="gemini-4-neon", options={"thought_level": "high"})
+        routes = dict(approved=True, source="device", presets={"neon": neon}, roles={role: {"primary": "neon"}})
+        return catalog, neon, routes
+
+    def metered_thread(self):
+        path = self.home / "projection.sqlite"
+        host = sqlite3.connect(path)
+        self.addCleanup(host.close)
+        host.execute("CREATE TABLE orchestration_v2_projection_provider_turns "
+                     "(provider_turn_id, thread_id, started_at, completed_at, payload_json)")
+        projection = patch("pipeline.t3.projection", return_value=path)
+        projection.start()
+        self.addCleanup(projection.stop)
+
+        def add(turn, model="gemini-4-neon-high", *, start="2026-01-01", end="2026-01-02", **counts):
+            counts = counts or dict(inputTokens=8, cachedInputTokens=4, outputTokens=2)
+            payload = dict(model=model, turnTokenUsage=dict(usageScope="main_agent", usageStatus="complete", **counts))
+            host.execute("""INSERT INTO orchestration_v2_projection_provider_turns
+                            VALUES(?,'thread',?,?,?)""", (turn, start, end, json.dumps(payload)))
+            host.commit()
+
+        return add
+
+    def dedicated_review(self, *, late, ready_first=False):
+        catalog, neon, routes = self.neon("quality")
+        self.run_task("review-only", routes=routes, budgets={"max_tokens": 100000} if ready_first else {})
+        self.file.write_text("review target\n")
+        self.invoke(verification.verify)
+        self.begin("5")
+        self.invoke(verification.review_index)
+        job = self.invoke(dispatch.reserve, capabilities=catalog, role="quality")
+        reply = json.loads(job["launch"]["task"])["reply"]
+        native = settled(taskId="native", childThreadId="thread", childRunId="run",
+                         clientRequestId=job["request_id"], changedFiles=[],
+                         startedAt="2026-12-31T02:50:18.926Z", completedAt="2026-12-31T02:53:06.595Z")
+        reported = dict(inputTokens=39894, outputTokens=28750, cachedInputTokens=0)
+        raw = dict(host=native, observed=dict(neon, executedModel="gemini-4-neon-high"), metrics=reported,
+                   summary=json.dumps(dict(reply, summary="No defects in the reviewed changes.")))
+        add = self.metered_thread()
+
+        def initialize():
+            add("initialize", start="2026-12-31T02:49:15.687Z", end="2026-12-31T02:49:19.190Z",
+                inputTokens=17358, outputTokens=59, cachedInputTokens=120)
+
+        def review():
+            add("review", start="2026-12-31T02:50:18.947Z", end="2026-12-31T02:53:06.569Z", **reported)
+
+        if not late or ready_first:
+            initialize()
+        if not late:
+            review()
+        with patch("sys.stdin", StringIO(json.dumps(raw))):
+            event = self.invoke(receipts.submit, request_id=job["request_id"])
+        self.assertEqual(event["status"], "completed")
+        self.assertEqual(event["settlement_v1"]["reported"], reported)
+        if ready_first:
+            usage.require_routes(self.registry, self.task)
+            self.assertEqual(self.invoke(usage.refresh)["changed"], 0)
+            before = budgets.balance(self.db, self.task)["total"]
+            self.assertEqual((before["unknown"], before["remaining"]), (1, None))
+            with self.assertRaisesRegex(ValueError, "unknown total budget usage"):
+                budgets.reserve(self.db, self.task, None)
+            agent, = analytics.agents(self.registry)
+            self.assertEqual(agent["usage_coverage"]["status"], "incomplete")
+            self.assertIsNone(agent["input_tokens"])
+        if late:
+            if not ready_first:
+                initialize()
+            review()
+        source = usage.observations(self.registry, self.task)
+        self.assertEqual(budgets.balance(self.db, self.task, source=source)["total"]["consumed"], 86061)
+        agent, = analytics.agents(self.registry)
+        self.assertEqual((agent["role"], agent["input_tokens"], agent["output_tokens"], agent["cached_tokens"]),
+                         ("quality", 57252, 28809, 120))
+        if late:
+            self.resume()
+        self.assertEqual(self.invoke(usage.refresh)["changed"], 0)
+        usage.require_routes(self.registry, self.task)
+        balance = budgets.balance(self.db, self.task)
+        self.assertEqual(balance["total"]["consumed"], 86061)
+        self.assertEqual(balance["uncached_input"]["consumed"], 57132)
+        saved, = self.db.execute("SELECT details FROM usage WHERE agent_id IS NOT NULL").fetchall()
+        projection = json.loads(saved[0])["projection_v1"]
+        self.assertEqual(projection["explicit"], reported)
+        self.assertEqual((projection["turns"], projection["covered"]), (2, 2))
+        self.assertEqual(sorted(row[2:] for row in projection["confirmed"].values()),
+                         [[17358, 59, 120], [39894, 28750, 0]])
+
+    def test_dedicated_review_charges_both_turns_at_settlement(self):
+        self.dedicated_review(late=False)
+
+    def test_dedicated_review_charges_late_projection_once_on_resume(self):
+        self.dedicated_review(late=True)
+
+    def test_dedicated_review_with_only_ready_projected_at_settlement(self):
+        self.dedicated_review(late=True, ready_first=True)
+
+    def test_neon_review_uses_approved_read_only_packet_and_exact_observation(self):
+        catalog, neon, routes = self.neon("quality")
+        self.run_task("review-only", routes=routes)
+        self.file.write_text("review target\n")
+        self.invoke(verification.verify)
+        self.begin("5")
+        self.invoke(verification.review_index)
+        with self.assertRaisesRegex(ValueError, "antigravity"):
+            self.reserve("quality")
+        job = self.invoke(dispatch.reserve, capabilities=catalog, role="quality")
+        launch = job["launch"]
+        self.assertEqual(launch["target"], neon)
+        self.assertEqual((launch["runtimeMode"], launch["interactionMode"], job["access"]),
+                         ("auto", "plan", "read-only"))
+        packet = json.loads(launch["task"])
+        self.assertIn("+review target", packet["sections"]["diff"])
+        self.assertEqual(packet["reply"]["tools"], [])
+        for phrase in ("No tools", "shell", "git, ls or find"):
+            self.assertIn(phrase, packet["rules"])
+        policy = routing.freeze("review-only", routes)
+        for bad in (dict(policy, approval=None), dict(policy, approval=dict(source="device", roles=["testing"])),
+                    dict(policy, fixed=True)):
+            with self.assertRaisesRegex(ValueError, "unauthorized"):
+                routing.review_authority(bad, "quality", launch, None)
+        native = settled(taskId="native", childThreadId="thread", childRunId="run",
+                         clientRequestId=job["request_id"], changedFiles=[])
+        add = self.metered_thread()
+        add("initialize")
+        add("review")
+        raw = dict(host=native, observed=dict(neon, executedModel="gemini-4-neon-high"),
+                   summary=json.dumps(dict(packet["reply"], summary="No defects in the reviewed changes.")))
+
+        def submit():
+            with patch("sys.stdin", StringIO(json.dumps(raw))):
+                return self.invoke(receipts.submit, request_id=job["request_id"])
+
+        event = submit()
+        self.assertEqual(event["status"], "completed")
+        self.assertEqual(event["reviewer_v1"]["packet"], packet["reply"]["packet"])
+        self.assertEqual(submit(), event)
+        self.assertEqual(budgets.balance(self.db, self.task)["total"]["consumed"], 20)
+        agent, = analytics.agents(self.registry)
+        self.assertEqual(agent["usage_models"], ["gemini-4-neon-high"])
+        self.assertEqual(agent["input_tokens"], 16)
+        self.assertEqual(self.invoke(usage.refresh)["changed"], 0)
+
+        def coverage():
+            row = lifecycle.state(self.db, self.task)
+            return workflow.review_coverage(self.registry, row, dispatch.active(self.db, self.task),
+                                            dispatch.inputs(self.registry, row))
+
+        self.assertIn("quality", coverage())
+        usage.require_routes(self.registry, self.task)
+        add("foreign", "gemini-4-neon-xhigh")
+        self.assertNotIn("quality", coverage())
+        with self.assertRaisesRegex(ValueError, "model mismatch"):
+            submit()
+        self.assertEqual(self.invoke(usage.refresh)["changed"], 1)
+        with self.assertRaisesRegex(ValueError, "model mismatch"):
+            usage.require_routes(self.registry, self.task, source=None)
+        self.assertEqual(budgets.balance(self.db, self.task)["total"]["unknown"], 1)
+
+    def recovered_neon_writer(self, *, projected=True, **evidence):
+        catalog, neon, routes = self.neon("implementer")
+        self.run_task(routes=routes, budgets={"max_tokens": 100})
+        self.begin("4")
+        job = self.invoke(dispatch.reserve, role="implementer", files=["source"], capabilities=catalog,
+                          item_id=dispatch.ready(self.registry, self.task)[0]["item_id"])
+        add = self.metered_thread()
+        if projected:
+            add("write")
+        ids = dict(taskId="native", childThreadId="thread", childRunId="run", clientRequestId=job["request_id"])
+        proof = settled(**ids, source="T3", request_id=job["request_id"], changedFiles=[], **evidence)
+        action = self.resume([proof])["next_action"]
+        return job, ids, dict(neon, executedModel="gemini-4-neon-high"), add, action
+
+    def test_neon_writer_can_supply_execution_at_adoption_after_refresh(self):
+        job, ids, observed, add, action = self.recovered_neon_writer()
+        self.assertEqual(action, "adopt_or_discard")
+        add("later")
+        self.assertEqual(self.invoke(usage.refresh)["changed"], 1)
+        self.assertEqual(self.invoke(usage.refresh)["changed"], 0)
+        for view in (guidance.next_action, recovery.bundle):
+            self.assertEqual(view(self.registry, self.task)["next_action"], "adopt_or_discard")
+        agent, = analytics.agents(self.registry)
+        self.assertIsNone(agent["executed_model"])
+        self.assertEqual(agent["usage_models"], ["gemini-4-neon-high"])
+        with self.assertRaisesRegex(ValueError, "unknown total budget usage"):
+            budgets.reserve(self.db, self.task, None)
+        for invalid in (None, job["launch"]["target"], dict(observed, executedModel="gemini-4-neon"),
+                        dict(observed, providerInstanceId="other"), dict(observed, options={"thought_level": "low"}),
+                        dict(observed, executedModel="gemini-4-neon-low")):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "missing completed host"):
+                self.report(job, host=ids, adopt=True, settle=True, observed=invalid)
+        event = self.report(job, host=ids, adopt=True, settle=True, observed=observed)
+        self.assertEqual(event["status"], "completed")
+        self.assertEqual(self.invoke(usage.refresh)["changed"], 0)
+        self.assertEqual(budgets.balance(self.db, self.task)["total"]["consumed"], 20)
+        usage.require_routes(self.registry, self.task)
+
+    def test_neon_writer_late_projection_must_match_recovered_run(self):
+        job, ids, observed, add, action = self.recovered_neon_writer(
+            projected=False, startedAt="2026-01-01T00:00:00Z", completedAt="2026-01-01T00:00:30Z")
+        self.assertEqual(action, "adopt_or_discard")
+        add("write", start="2026-01-01T00:00:02Z", end="2026-01-01T00:00:22Z")
+        for change in (dict(childRunId="wrong"), dict(environmentId="other"),
+                       dict(startedAt="2026-01-01T00:00:01Z")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.report(job, host=dict(ids, **change), adopt=True, settle=True, observed=observed)
+        with self.assertRaisesRegex(ValueError, "missing completed host"):
+            self.report(job, host=ids, adopt=True, settle=True, observed=observed, metrics={"inputTokens": 7})
+        add("outside", start="2026-01-01T00:00:31Z", end="2026-01-01T00:00:32Z")
+        self.assertEqual(guidance.next_action(self.registry, self.task)["next_action"], "discard")
+        self.invoke(usage.refresh)
+        with self.assertRaisesRegex(ValueError, "missing completed host"):
+            self.report(job, host=ids, adopt=True, settle=True, observed=observed)
+
+    def test_neon_writer_late_foreign_projection_blocks_adoption(self):
+        job, ids, observed, add, action = self.recovered_neon_writer(projected=False)
+        self.assertEqual(action, "adopt_or_discard")
+        add("write")
+        self.assertEqual(guidance.next_action(self.registry, self.task)["next_action"], "adopt_or_discard")
+        add("foreign", "gemini-4-neon-low")
+        self.assertEqual(guidance.next_action(self.registry, self.task)["next_action"], "discard")
+        with self.assertRaisesRegex(ValueError, "missing completed host"):
+            self.report(job, host=ids, adopt=True, settle=True, observed=observed)
+
+    def test_neon_writer_saved_counter_conflict_blocks_adoption(self):
+        job, ids, observed, _, action = self.recovered_neon_writer(metrics={"inputTokens": 7})
+        self.assertEqual(action, "discard")
+        self.assertEqual(self.invoke(usage.refresh)["changed"], 0)
+        with self.assertRaisesRegex(ValueError, "missing completed host"):
+            self.report(job, host=ids, adopt=True, settle=True, observed=observed)
+
+    def test_neon_recovered_execution_is_checked_again_at_writer_acceptance(self):
+        catalog, neon, routes = self.neon("implementer")
+        self.run_task(routes=routes)
+        self.begin("4")
+        item = dispatch.ready(self.registry, self.task)[0]["item_id"]
+        job = self.invoke(dispatch.reserve, role="implementer", item_id=item, files=["source"],
+                          capabilities=catalog)
+        add = self.metered_thread()
+        add("write")
+        ids = dict(taskId="native", childThreadId="thread", childRunId="run", clientRequestId=job["request_id"])
+        observed = dict(neon, executedModel="gemini-4-neon-high")
+        proof = settled(**ids, source="T3", request_id=job["request_id"], observed=observed, changedFiles=[])
+        self.assertEqual(self.resume([proof])["next_action"], "adopt_or_discard")
+        self.assertEqual(budgets.balance(self.db, self.task)["total"]["consumed"], 10)
+        event = self.report(job, host=ids, adopt=True, settle=True, observed=observed)
+        self.assertEqual(event["status"], "completed")
+        add("later")
+        source = usage.observations(self.registry, self.task)
+        self.assertEqual(budgets.balance(self.db, self.task, source=source)["total"]["consumed"], 20)
+        self.assertEqual(self.invoke(usage.refresh)["changed"], 1)
+        self.invoke(verification.verify)
+        self.invoke(verification.accept, item_id=item, reason="verified")
+
+    def test_mixed_neon_execution_cannot_be_rehabilitated_by_refresh(self):
+        catalog, neon, routes = self.neon("implementer")
+        self.run_task(routes=routes)
+        self.begin("4")
+        job = self.invoke(dispatch.reserve, role="implementer", files=["source"], capabilities=catalog,
+                          item_id=dispatch.ready(self.registry, self.task)[0]["item_id"])
+        add = self.metered_thread()
+        add("initialize")
+        add("write", "other")
+        ids = dict(taskId="native", childThreadId="thread", childRunId="run", clientRequestId=job["request_id"])
+        result = self.report(job, host=ids, settle=True, observed=dict(neon, executedModel="gemini-4-neon-high"))
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("route mismatch", result["problems"])
+        with closing(sqlite3.connect(self.home / "projection.sqlite")) as host:
+            host.execute("DELETE FROM orchestration_v2_projection_provider_turns WHERE provider_turn_id='write'")
+            host.commit()
+        self.invoke(usage.refresh)
+        agent, = analytics.agents(self.registry)
+        self.assertEqual(agent["status"], "failed")
+        self.assertEqual(agent["usage_models"], ["gemini-4-neon-high", "other"])
+        self.assertIsNone(agent["input_tokens"])
+
     def start(self):
         self.run_task(routes=consent())
         self.begin("4")
@@ -91,14 +375,8 @@ class RouteTests(PipelineFixture):
                 routing.freeze("quick", dict(profile, approved=True, source="device", presets={"luna": bad}))
 
     def test_neon_cancelled_receipt_uses_execution_id_without_changing_launch(self):
-        catalog = capabilities()
-        catalog["providers"].append(dict(
-            providerInstanceId="antigravity", driverKind="antigravity", canRunChildTask=True,
-            canRunCrossProviderChildTask=True, runtimeModes=["auto"], models=[
-                dict(id="gemini-4-neon", options=[dict(id="thought_level", values=["high"])])]))
-        neon = dict(providerInstanceId="antigravity", model="gemini-4-neon", options={"thought_level": "high"})
-        self.run_task(routes=dict(approved=True, source="device", presets={"neon": neon},
-                                  roles={"implementer": {"primary": "neon"}}))
+        catalog, neon, routes = self.neon("implementer")
+        self.run_task(routes=routes)
         self.begin("4")
         item = dispatch.ready(self.registry, self.task)[0]["item_id"]
         job = self.invoke(dispatch.reserve, role="implementer", item_id=item, files=["source"],
@@ -295,6 +573,27 @@ class RouteTests(PipelineFixture):
 
     def test_provider_failure_while_peer_pending_never_authorizes_fallback(self):
         self.run_task("from-plan", plan=task(1, "source") + task(2, "peer"), routes=consent())
+        self.decision("plan")
+        self.begin("4")
+        self.job, peer = self.launch_group(attributed=True)
+        result = self.finish_writer(self.job, "failed", failureKind="provider", latestTerminalStatus="failed",
+                                    changedFiles=[])
+        self.assertEqual(result["problems"], [])
+        self.assertNotIn("provider_failure_v1", result)
+        self.assertIn("incomplete writer batch", self.finish_writer(peer, changedFiles=[])["problems"])
+        self.discard(peer)
+        self.discard(self.job)
+        self.assertFalse(dispatch.outstanding(self.db, self.task))
+        self.assertFalse(self.db.execute("""SELECT 1 FROM events WHERE
+                         json_extract(details,'$.provider_failure_v1') IS NOT NULL""").fetchone())
+        with self.assertRaisesRegex(ValueError, "group reservation"):
+            self.retry()
+        for retry in self.launch_group(attributed=True):
+            self.assertEqual(retry["launch"]["target"], self.job["launch"]["target"])
+            self.assertNotIn("fallback_for", retry["route_v1"])
+
+    def test_legacy_peer_pending_blocks_individual_fallback_authorization(self):
+        start_legacy(self, "from-plan", plan=task(1, "source") + task(2, "peer"), routes=consent())
         self.decision("plan")
         self.begin("4")
         catalog = dict(capabilities(), canAttributeChangedFiles=True)

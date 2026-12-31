@@ -33,10 +33,12 @@ def pins(layers, requirements):
 
 def script_digest(root, details):
     """Pin dependencies separately so external scripts cannot satisfy repository pins."""
-    commands = {pin["step"]["cmd"] for pin in details.get("check_pins", [])}
-    commands.update(step["cmd"] for step in details["restrictions"].get("steps", [])
-                    if not step.get("optional"))
-    return layers_digest(sorted(set(config._script_inputs(root, commands))))
+    steps = [pin["step"] for pin in details.get("check_pins", [])]
+    steps.extend(step for step in details["restrictions"].get("steps", []) if not step.get("optional"))
+    inputs = set(config._script_inputs(root, {step["cmd"] for step in steps}))
+    inputs.update(("protected", config.protected_digest(root, step))
+                  for step in steps if "protected_inputs" in step)
+    return layers_digest(sorted(inputs))
 
 
 def check_pins(registry, row):
@@ -56,7 +58,7 @@ def check_inventory(db, task_id, resolved):
     """Bootstrap and later additions become mandatory once submitted to the parent runner."""
     prior = db.execute("""SELECT DISTINCT pin.value FROM events e, json_each(e.details,'$.inventory_pins') pin
                           WHERE e.task_id=? AND e.kind='check_started'""", (task_id,))
-    current = set(config.inventory_pins(resolved["steps"]))
+    current = set(config.check_pins(resolved))
     if any(pin[0] not in current for pin in prior):
         raise ValueError("mandatory inventory changed")
 
@@ -77,6 +79,23 @@ def checked_config(registry, row):
     result = resolve_layers(row, load_layers(registry.db, row))
     check_inventory(registry.db, row["task_id"], result)
     return result
+
+
+def protected_paths(registry, row):
+    """Return repository-relative paths to exclude from writer scopes and patch application."""
+    return resolved_protected_paths(Path(row["path"]), checked_config(registry, row))
+
+
+def resolved_protected_paths(root, resolved):
+    """Use the caller's checked config without resolving registry layers again."""
+    steps = [s for s in resolved["steps"] if not s.get("optional")]
+    paths = set(resolved["instruction_digests"])
+    if config._file(root, ".llm/verify.json"):
+        paths.add(".llm/verify.json")
+    paths.update(name for step in steps for name in step.get("protected_inputs", []))
+    paths.update(item[1] for item in config._script_inputs(root, {s["cmd"] for s in steps})
+                 if item[0] in ("file", "script"))
+    return frozenset(paths)
 
 
 def resolve_layers(row, layers):

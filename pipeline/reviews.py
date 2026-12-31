@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import stat
 
-from . import batch, lifecycle as life, settings, t3, usage, workspace
+from . import batch, lifecycle as life, review_packet, settings, t3, usage, workspace
 from .artifacts import _directory, read_artifact
 from .privacy import REDACTED, redact, safe_json
 
@@ -25,11 +25,15 @@ def policy(level, mode):
 
 
 def selected(registry, row):
-    requested = life.requirements(registry, row["task_id"]).get("review_policy")
+    requirements = life.requirements(registry, row["task_id"])
+    requested = requirements.get("review_policy")
     creation = registry.db.execute("SELECT details FROM events WHERE task_id=? AND kind='new'",
                                    (row["task_id"],)).fetchone()
     saved = json.loads(creation[0]).get("review_policy") if creation else None
     if not saved and requested is None:
+        # Packet-enabled tasks must authenticate receipts even without a separate policy.
+        if requirements.get("routing_v1", {}).get("review_packet_v1"):
+            return policy("strict", row["mode"])
         return None  # Legacy strict, without versioned receipts.
     expected = requested or policy("strict", row["mode"])
     if (saved != expected or expected.get("level") not in POLICIES
@@ -80,8 +84,10 @@ def cosmetic_only(db, step):
 
 
 def request_digest(step_id, role, details):
-    return settings.layers_digest([step_id, role, details["launch"], details["before"],
-                                   details.get("lens"), details.get("plan_id")])
+    fields = [step_id, role, details["launch"], details["before"], details.get("lens"), details.get("plan_id")]
+    if "review_packet_v1" in details:
+        fields.append(details["review_packet_v1"])
+    return settings.layers_digest(fields)
 
 
 def reviewer(job, details):
@@ -92,7 +98,36 @@ def reviewer(job, details):
     result.update(target=details["launch"]["target"], observed=details["observed"],
                   inputs=settings.layers_digest(details["before"]), lens=details.get("lens"),
                   plan_id=details.get("plan_id"), summary_digest=settings.layers_digest(details["summary"]))
+    if "review_packet_v1" in details:
+        result.update(packet=details["review_packet_v1"]["digest"], coverage=details["review_result_v1"])
     return result
+
+
+def _reserved(db, job, details):
+    reservations = db.execute("""SELECT details FROM events WHERE task_id=? AND run_id=? AND generation=?
+        AND kind='dispatch_pending' AND json_extract(details,'$.request_id')=?""",
+        (job["task_id"], job["run_id"], job["generation"], job["request_id"])).fetchall()
+    if len(reservations) != 1:
+        return False
+    pending = json.loads(reservations[0][0])
+    return (pending.get("agent_id") == job["id"] and pending.get("role") == job["role"]
+            and pending.get("review_packet_v1") == details.get("review_packet_v1")
+            and pending.get("review_request_v1") == request_digest(job["step_id"], job["role"], details))
+
+
+def adds_context(db, history, details):
+    """Count only source lines absent from the entire matching retry sequence."""
+    def lines(request):
+        for excerpt in review_packet.excerpts(request):
+            for line in range(excerpt["first"], excerpt["last"] + 1):
+                yield excerpt["path"], line
+
+    covered = set()
+    for job, previous in history:
+        if not previous.get("review_packet_v1") or not _reserved(db, job, previous):
+            return False
+        covered.update(lines(previous))
+    return any(line not in covered for line in lines(details))
 
 
 def authenticated(db, row, job, details):
@@ -106,18 +141,23 @@ def authenticated(db, row, job, details):
         AND json_extract(details,'$.status')='completed'""",
         (row["task_id"], row["run_id"], row["generation"], job["request_id"])).fetchall()
     try:
-        reservations = db.execute("""SELECT details FROM events WHERE task_id=? AND run_id=? AND generation=?
-            AND kind='dispatch_pending' AND json_extract(details,'$.request_id')=?""",
-            (row["task_id"], row["run_id"], row["generation"], job["request_id"])).fetchall()
-        if len(reservations) != 1:
+        if len(events) != 1 or not _reserved(db, job, details):
             return False
-        pending = json.loads(reservations[0][0])
-        if (pending.get("agent_id") != job["id"] or pending.get("role") != job["role"]
-                or pending.get("review_request_v1") != request_digest(job["step_id"], job["role"], details)):
-            return False
+        event = json.loads(events[0][0])
         binding = reviewer(job, details)
-        t3.validate_observed(binding["target"], binding["observed"])
-        return (len(events) == 1 and json.loads(events[0][0]).get("reviewer_v1") == binding
+        executed = t3.validate_observed(binding["target"], binding["observed"])
+        if "review_context_v1" in details["before"]:
+            # Older packet journals could mark prose or an unbound JSON reply complete.
+            result = details.get("review_result_v1")
+            if (not executed or not usage._completed_settlement(job, event.get("settlement_v1"))
+                    or not details.get("review_packet_v1")
+                    or details.get("review_permission_v1") or details.get("cancel_requested_v1")
+                    or not isinstance(result, dict) or result.get("legacy")
+                    or result.get("complete") is not True or result.get("missing") != []
+                    or not review_packet.assess(details["review_packet_v1"], details["summary"],
+                                                reads=result.get("delivery_reads", 0))["complete"]):
+                return False
+        return (event.get("reviewer_v1") == binding
                 and binding["target"]["model"] == job["model"]
                 and binding["target"]["providerInstanceId"] == job["provider"])
     except (KeyError, TypeError, ValueError):
@@ -227,11 +267,21 @@ def _record(registry, row, step, current, role, reason, source=usage._AUTO):
         source = usage.observations(registry, row["task_id"])
     for job in jobs:
         details = json.loads(job["details"])
-        if (details.get("before") == expected and authenticated(db, row, job, details)
+        original = details.get("before")
+        if "review_context_v1" in expected:
+            # Carry matches the original check, not the new comment-only verification.
+            check = original["review_context_v1"]["check"]
+            expected = dict(expected, review_context_v1=dict(expected["review_context_v1"], check=check))
+        if (original == expected and authenticated(db, row, job, details)
                 and not usage.current_mismatch(registry, job, details.get("metrics", {}), source=source)
                 and db.execute("""SELECT 1 FROM events WHERE task_id=? AND id>? AND id<?
                     AND kind='agent_result' AND json_extract(details,'$.reviewer_v1.id')=?""",
                     (row["task_id"], start, end, job["id"])).fetchone()):
+            if "review_context_v1" in original:
+                for excerpt in review_packet.excerpts(details):
+                    key = settings.layers_digest(excerpt["path"])
+                    if not a.get(key) or a[key] != b.get(key):
+                        raise ValueError("changed or unproven review excerpt source")
             matches.append(reviewer(job, details))
     if len(matches) != 1:
         raise ValueError("missing unique original reviewer evidence")

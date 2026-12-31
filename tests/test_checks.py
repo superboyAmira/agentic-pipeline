@@ -25,6 +25,45 @@ class Checks(unittest.TestCase):
         self.root = Path(folder.name).resolve()
         self.config = {"steps": [step("first"), step("second")]}
 
+    def test_protected_check_rejects_filtered_or_skipped_required_case_at_exit_zero(self):
+        from pipeline.config import resolve_config
+
+        suite = self.root / "test_report.py"
+        suite.write_text("import unittest\nclass T(unittest.TestCase):\n"
+                         " def test_smoke(self): pass\n"
+                         " def test_content(self): self.skipTest('disabled')\n")
+        for selection in ("", " -k smoke"):
+            spec = step("report", "python3 -B -m unittest -v" + selection,
+                        inventory=dict(tests=["test_report.T.test_content"], allow_skips=True),
+                        protected_inputs=["test_report.py"])
+            config = resolve_config(self.root, restrictions=dict(steps=[spec]))
+            result = run_checks(self.root, config)
+            row = next(row for row in result["steps"] if row["name"] == "report")
+            self.assertEqual(row["exit_code"], 0, row)
+            self.assertEqual(row["inventory"]["skipped"], int(not selection))
+            self.assertIn("mandatory test", row["reason"])
+            self.assertFalse(result["green"])
+
+    def test_protected_check_rehashes_before_and_after_its_own_command(self):
+        from pipeline.config import resolve_config
+
+        suite = self.root / "test_report.py"
+        data = self.root / "input.txt"
+        data.write_text("original")
+        suite.write_text("import unittest\nfrom pathlib import Path\nclass T(unittest.TestCase):\n"
+                         " def test_content(self): Path('input.txt').write_text('changed')\n")
+        spec = step("report", "python3 -B -m unittest -v test_report",
+                    inventory=dict(tests=["test_report.T.test_content"]),
+                    protected_inputs=["test_report.py", "input.txt"])
+        config = resolve_config(self.root, restrictions=dict(steps=[spec]))
+        for code in (0, None):
+            result = run_checks(self.root, config, only="report")
+            row = result["steps"][0]
+            self.assertEqual(row["exit_code"], code)
+            self.assertEqual(row["status"], "fail")
+            self.assertIn("protected verification inputs", row["reason"])
+            self.assertNotIn("protected_digest", row)
+
     def test_git_evidence_timeout_is_bounded(self):
         with patch("pipeline.checks.subprocess.run", side_effect=subprocess.TimeoutExpired("git", 1)) as run:
             with self.assertRaisesRegex(ValueError, "timed out"):

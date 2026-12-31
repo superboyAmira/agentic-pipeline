@@ -85,6 +85,16 @@
       ]
     },
     {
+      "id": "execution-validation",
+      "path": "docs/execution-validation.md",
+      "title": "Execution mode validation and Appercept measurements",
+      "related": [
+        "execution-modes-plan",
+        "workflow",
+        "recovery"
+      ]
+    },
+    {
       "id": "plan",
       "path": "docs/plans/20261229-pipeline.md",
       "title": "Implementation plan",

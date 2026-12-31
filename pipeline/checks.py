@@ -14,7 +14,7 @@ import subprocess
 import time
 
 from . import policy
-from .privacy import REDACTED, redact, redact_output, sensitive_name
+from .privacy import REDACTED, redact, redact_output, sensitive_name, unique_fields
 from .workspace import GIT_TIMEOUT, git_environment
 
 
@@ -173,13 +173,6 @@ _MAX_NAMES = 2048
 _MAX_LINE = 65536
 
 
-def _unique(pairs):
-    result = dict(pairs)
-    if len(pairs) != len(result):
-        raise ValueError("duplicate JSON key")
-    return result
-
-
 class Inventory:
     """Stream test evidence separately from the redacted log tail."""
 
@@ -214,7 +207,7 @@ class Inventory:
                 if self.runner == "unittest":
                     self._python(line)
                 else:
-                    self._go(json.loads(line, object_pairs_hook=_unique))
+                    self._go(json.loads(line, object_pairs_hook=unique_fields))
             except (ValueError, TypeError, AttributeError, RecursionError, UnicodeError):
                 self.invalid = True
         if len(self.pending) > _MAX_LINE:
@@ -442,9 +435,20 @@ def _capture(proc, timeout, inventory):
     return output[-_OUTPUT_BYTES:], total > _OUTPUT_BYTES, code, reason
 
 
-def _step(root, step, timeout):
+def _intact(root, step, expected):
+    from .config import protected_digest
+    try:
+        return expected is not None and protected_digest(root, step) == expected
+    except (OSError, ValueError):
+        return False
+
+
+def _step(root, step, timeout, *, expected=None):
     result = dict(name=step["name"], status="fail", exit_code=None, duration_s=0.0,
                   output="", truncated=False, failed_hints=[])
+    if "protected_inputs" in step and not _intact(root, step, expected):
+        result.update(reason="missing or changed protected verification inputs")
+        return result
     required = step.get("requires")
     if required and shutil.which(required) is None:
         result.update(reason=f"{required} not installed", status="skipped" if step.get("optional") and "inventory" not in step else "fail")
@@ -466,6 +470,11 @@ def _step(root, step, timeout):
         if "inventory" in step:
             from .acceptance import inventory_error
             reason = reason or inventory_error(step["inventory"], result.get("inventory"))
+        if "protected_inputs" in step:
+            if _intact(root, step, expected):
+                result["protected_digest"] = expected
+            else:
+                reason = "protected verification inputs changed during check"
         result.update(exit_code=code, output=output, truncated=truncated)
         if code == 0 and not reason:
             result["status"] = "pass"
@@ -501,7 +510,7 @@ def run_checks(root: Path, config: dict, *, only=None, local=False) -> dict:
             results.append(dict(name=step["name"], status="not_run", reason="earlier blocking failure",
                                 duration_s=0.0, exit_code=None, output="", truncated=False, failed_hints=[]))
             continue
-        result = _step(root, step, timeout)
+        result = _step(root, step, timeout, expected=config.get("protected_digests", {}).get(step["name"]))
         results.append(result)
         blocked = result["status"] == "fail" and step.get("blocking", False)
     failed = [r["name"] for r in results if r["status"] == "fail"]

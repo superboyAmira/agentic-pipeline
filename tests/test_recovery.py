@@ -2,10 +2,130 @@
 import json
 from pathlib import Path
 
-from pipeline import lifecycle as life, recovery
-from pipeline.registry import Registry
+from pipeline import dispatch, lifecycle as life, recovery, verification
+from pipeline.registry import Registry, active_slots, attempt_state, change_blockers
+from tests.test_dispatch import PipelineFixture
 from tests.test_lifecycle import Fixture
 from tests.test_t3 import settled
+
+
+class NativeRecoveryTests(PipelineFixture):
+    def setUp(self):
+        super().setUp()
+        self.run_task("review-only")
+        self.file.write_text("patch")
+        self.assertTrue(self.invoke(verification.verify)["green"])
+        self.begin("5")
+        self.invoke(verification.review_index)
+        self.job = self.reserve("testing")
+        request = self.job["request_id"]
+        self.proof = settled("interrupted", request_id=request, clientRequestId=request, taskId="native",
+                             childThreadId="thread", childRunId="run", source="T3",
+                             startedAt="2026-12-01T00:00:00Z", completedAt="2026-12-01T00:00:06Z")
+
+    def test_takeover_closes_lost_launch_reply_once_and_preserves_history(self):
+        self.invoke(life.pause, reason="switch")
+        history = list(self.db.execute("SELECT * FROM events ORDER BY id"))
+        self.registry.close()
+        self.registry = Registry(self.product)
+        self.db = self.registry.db
+        for proof in (dict(self.proof, childThreadId=None), dict(self.proof, hasPendingChildRuns=True),
+                      dict(self.proof, latestTerminalRunId="wrong"), dict(self.proof, clientRequestId="wrong")):
+            with self.assertRaises(ValueError):
+                recovery.resume(self.registry, self.task, "two", 1, jobs=[proof])
+            self.assertEqual(len(active_slots(self.db, self.task)), 1)
+        recovery.resume(self.registry, self.task, "two", 1, jobs=[dict(self.proof, metrics={"inputTokens": 3})])
+        self.assertEqual(list(self.db.execute("SELECT * FROM events ORDER BY id LIMIT ?", (len(history),))), history)
+        job, = self.db.execute("SELECT * FROM agents")
+        self.assertEqual(job["generation"], 1)
+        self.assertFalse(attempt_state(job).creditable)
+        self.assertEqual(json.loads(job["details"])["settlement_v1"]["host_status"], "interrupted")
+        self.assertFalse(active_slots(self.db, self.task))
+        dispatch.require_idle(self.db, self.task)
+        self.assertEqual(tuple(self.db.execute("SELECT input_tokens,output_tokens,duration_s FROM usage").fetchone()),
+                         (3, None, 6))
+        with self.assertRaisesRegex(ValueError, "stale"):
+            recovery.resume(self.registry, self.task, "two", 1, jobs=[self.proof])
+        with self.assertRaisesRegex(ValueError, "stale"):
+            self.invoke(dispatch.record, request_id=self.job["request_id"], host={})
+
+    def test_changed_review_input_still_blocks_after_takeover(self):
+        self.file.write_text("unexpected")
+        self.resume([self.proof])
+        self.assertFalse(active_slots(self.db, self.task))
+        job, = change_blockers(self.db, self.task)
+        self.assertIn("changed inputs", json.loads(job["details"])["problems"])
+
+    def test_reported_review_edits_block_takeover_disposition_without_storing_paths(self):
+        request = self.reserve("quality")["request_id"]
+        interrupted = dict(self.proof, changedFiles=["NEVER_STORE"])
+        cancelled = dict(interrupted, request_id=request, clientRequestId=request, status="cancelled",
+                         taskId="other", childThreadId="other-thread", childRunId="other-run")
+        self.resume([interrupted, cancelled])
+        self.assertFalse(active_slots(self.db, self.task))
+        blockers = list(change_blockers(self.db, self.task))
+        self.assertEqual({job["request_id"] for job in blockers}, {interrupted["request_id"], request})
+        for job in blockers:
+            details = json.loads(job["details"])
+            self.assertIn("changed inputs", details["problems"])
+            self.assertNotIn("disposition", details)
+        self.assertNotIn("NEVER_STORE", "\n".join(self.db.iterdump()))
+
+    def test_wrong_model_in_recovered_success_cannot_be_adopted(self):
+        target = self.job["launch"]["target"]
+        proof = dict(self.proof, status="completed", observed=dict(target, executedModel="foreign"))
+        self.assertEqual(self.resume([proof])["next_action"], "discard")
+        self.assertFalse(active_slots(self.db, self.task))
+        details = json.loads(self.db.execute("SELECT details FROM agents").fetchone()[0])
+        self.assertTrue(details["route_mismatch"])
+        self.assertEqual(details["rejection_v1"], ["route mismatch"])
+
+
+class WriterTakeoverTests(PipelineFixture):
+    def test_adoption_checks_writer_delta_saved_during_takeover(self):
+        self.run_task()
+        self.begin("4")
+        job = self.reserve()
+        self.file.write_text("reported")
+        ids = dict(taskId="native", clientRequestId=job["request_id"], childThreadId="thread", childRunId="run")
+        proof = settled(**ids, source="T3", request_id=job["request_id"], changedFiles=["source"])
+        self.assertEqual(self.resume([proof])["next_action"], "adopt_or_discard")
+        self.file.write_text("later edit")
+        target = job["launch"]["target"]
+        event = self.report(job, host=ids, adopt=True, settle=True, observed=dict(target, executedModel=target["model"]))
+        self.assertIn("changed writer evidence", event["rejection_v1"])
+        self.assertEqual(len(change_blockers(self.db, self.task)), 1)
+        self.assertEqual(self.file.read_text(), "later edit")
+
+    def test_recovered_writer_cannot_omit_invalid_attribution_on_adoption(self):
+        self.run_task()
+        self.begin("4")
+        job = self.reserve()
+        ids = dict(taskId="native", clientRequestId=job["request_id"], childThreadId="thread", childRunId="run")
+        proof = settled(**ids, source="T3", request_id=job["request_id"], changedFiles=["NEVER_STORE"])
+        self.assertEqual(self.resume([proof])["next_action"], "discard")
+        self.assertFalse(active_slots(self.db, self.task))
+        writer, = change_blockers(self.db, self.task)
+        self.assertIn("invalid host file attribution", json.loads(writer["details"])["rejection_v1"])
+        self.assertNotIn("NEVER_STORE", "\n".join(self.db.iterdump()))
+        target = job["launch"]["target"]
+        with self.assertRaisesRegex(ValueError, "missing completed host evidence"):
+            self.report(job, host=ids, adopt=True, settle=True, observed=dict(target, executedModel=target["model"]))
+
+    def test_adoption_preserves_original_native_duration_and_attempt(self):
+        self.run_task()
+        self.begin("4")
+        job = self.reserve()
+        ids = dict(taskId="native", clientRequestId=job["request_id"], childThreadId="thread", childRunId="run")
+        proof = settled(**ids, source="T3", request_id=job["request_id"], metrics={"inputTokens": 5},
+                        startedAt="2026-12-01T00:00:00Z", completedAt="2026-12-01T00:00:06Z")
+        self.assertEqual(self.resume([proof])["next_action"], "adopt_or_discard")
+        target = job["launch"]["target"]
+        event = self.report(job, host=ids, adopt=True, settle=True, observed=dict(target, executedModel=target["model"]))
+        self.assertEqual(event["settlement_v1"]["reported"]["inputTokens"], 5)
+        self.assertEqual([tuple(r) for r in self.db.execute("SELECT input_tokens,output_tokens,duration_s FROM usage")],
+                         [(5, None, 6)])
+        self.assertEqual(self.db.execute("SELECT attempt FROM work_items").fetchone()[0], 1)
 
 
 class RecoveryTest(Fixture):

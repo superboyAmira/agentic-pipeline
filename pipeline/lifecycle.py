@@ -16,6 +16,7 @@ import time
 from uuid import uuid4
 
 from . import acceptance as criteria
+from . import execution as execution_policy
 from .artifacts import write_artifact
 from .config import INVENTORY_PIN, _layer, verification_requirements
 from .privacy import redact, safe_json
@@ -25,7 +26,13 @@ from .workspace import choose_workspace, inspect_recorded, verify_workspace
 
 TTL = 900
 WORKSPACE = "workspace"
-_PROTOCOL = "protocol:reliability-v1"
+_PROTOCOLS = {
+    "reliability_v1": "protocol:reliability-v1",
+    "routing_v1": "protocol:routing-v1",
+    "reviews_v1": "protocol:reviews-v1",
+    "acceptance_v1": "protocol:acceptance-v1",
+    "execution_v1": "protocol:execution-v1",
+}
 BUDGET_DEFAULTS = dict(max_agents=64, max_parallel=3, max_retries=2, max_seconds=None, max_tokens=None)
 BUDGET_ALIASES = {"max_parallel_agents": "max_parallel", "max_retries_per_task": "max_retries",
                   "max_duration_minutes": "max_seconds", "max_total_tokens": "max_tokens",
@@ -104,42 +111,37 @@ def fence_for(row):
 
 def _resources(proposal):
     resources = [WORKSPACE] + ["shared:" + name for name in proposal["resources"]]
-    if proposal.get("reliability_v1"):
-        resources.append(_PROTOCOL)
-    if proposal.get("routing_v1"):
-        resources.append("protocol:routing-v1")
-    if proposal.get("reviews_v1"):
-        resources.append("protocol:reviews-v1")
-    if proposal.get("acceptance_v1"):
-        resources.append("protocol:acceptance-v1")
+    resources.extend(resource for flag, resource in _PROTOCOLS.items() if proposal.get(flag))
     return resources
 
 
-def protect_acceptance(db, row):
-    if row["details"]["proposal"].get("acceptance_v1"):
+def _add_protocol(db, row, flag):
+    # Pre-upgrade binaries compare the exact lease set before dispatch or takeover.
+    # Copy the workspace lease so this fence expires, transfers and releases with it.
+    if row["details"]["proposal"].get(flag):
         return
-    db.execute("UPDATE tasks SET details=json_set(details,'$.proposal.acceptance_v1',1) WHERE id=?",
-               (row["task_id"],))
+    db.execute("UPDATE tasks SET details=json_set(details,?,1) WHERE id=?",
+               ("$.proposal." + flag, row["task_id"]))
     db.execute("""INSERT INTO leases(workspace_id,resource,task_id,run_id,owner,generation,expires_at)
-                  SELECT workspace_id,'protocol:acceptance-v1',task_id,run_id,owner,generation,expires_at
-                  FROM leases WHERE task_id=? AND resource=?""", (row["task_id"], WORKSPACE))
+                  SELECT workspace_id,?,task_id,run_id,owner,generation,expires_at FROM leases
+                  WHERE task_id=? AND resource=?""", (_PROTOCOLS[flag], row["task_id"], WORKSPACE))
+
+
+def protect_acceptance(db, row):
+    _add_protocol(db, row, "acceptance_v1")
 
 
 def _protect_protocol(db, row, kind):
-    # Pre-upgrade binaries compare the exact lease set before dispatch or takeover.
-    # An additional workspace-local lease makes those transitions fail closed. It
-    # expires, transfers and is released with the other resources, never globally.
+    if kind == "execution_group_v1":
+        _add_protocol(db, row, "execution_v1")
+        return
     if row["details"]["proposal"].get("reliability_v1"):
         return
     if kind not in ("dispatch_pending", "agent_result", "identity_repaired", "usage_refreshed", "resume"):
         return
     if not db.execute("SELECT 1 FROM agents WHERE task_id=?", (row["task_id"],)).fetchone():
         return
-    db.execute("""UPDATE tasks SET details=json_set(details,'$.proposal.reliability_v1',1)
-                  WHERE id=?""", (row["task_id"],))
-    db.execute("""INSERT INTO leases(workspace_id,resource,task_id,run_id,owner,generation,expires_at)
-                  SELECT workspace_id,?,task_id,run_id,owner,generation,expires_at FROM leases
-                  WHERE task_id=? AND resource=?""", (_PROTOCOL, row["task_id"], WORKSPACE))
+    _add_protocol(db, row, "reliability_v1")
 
 
 def _reservations(db, row):
@@ -256,7 +258,7 @@ def _requirements(details):
     if not isinstance(details, dict) or not all(key in details for key in fields):
         raise ValueError("missing task requirements")
     values = {key: details[key] for key in fields}
-    for key in ("acceptance", "review_policy", "routing_v1"):
+    for key in ("acceptance", "review_policy", "routing_v1", "execution"):
         if key in details:
             values[key] = details[key]
     encoded = json.dumps(values, sort_keys=True, ensure_ascii=False, allow_nan=False)
@@ -281,6 +283,15 @@ def requirements(registry, task_id):
     verified = "requirements_digest" in creation
     if verified and creation["requirements_digest"] != digest:
         raise ValueError("task requirements digest mismatch")
+    if "execution" in values or "execution" in creation:
+        execution = execution_policy.freeze(values.get("execution"))
+        if values.get("execution") != execution:
+            raise ValueError("unverified task execution requirements")
+        if not verified and creation.keys() == {"host_action"} and execution == execution_policy.freeze():
+            # A pre-digest creation event cannot authorize even the implicit default.
+            del values["execution"]
+        elif not verified or execution != creation.get("execution"):
+            raise ValueError("unverified task execution requirements")
     policy = creation.get("routing_v1")
     if "routing_v1" in values and (not policy or values["routing_v1"] != policy):
         raise ValueError("unverified task routing requirements")
@@ -314,7 +325,7 @@ def _allocation(registry, details, path, *, binding=False):
 def new(registry, path: Path, goal, owner, *, mode="full", constraints=(), budgets=None,
         restrictions=None, acceptance=None, review_policy="strict", plan=None, items=(), resources=(), allowed_resources=(),
         base=None, dependent=False, integration=None, ttl=TTL, thread_id=None, environment_id=None,
-        routes=None, benchmark=False):
+        routes=None, benchmark=False, execution=None):
     """Reserve an inspected checkout or persist the exact T3 worktree request."""
     from . import reviews, routing
     goal = _text(goal)
@@ -332,7 +343,7 @@ def new(registry, path: Path, goal, owner, *, mode="full", constraints=(), budge
     occupied = [r[0] for r in registry.db.execute(
         "SELECT w.path FROM workspaces w JOIN leases l ON l.workspace_id=w.id WHERE w.status='bound'")]
     details = {"goal": goal, "constraints": [_text(c) for c in constraints], "budgets": budgets or {},
-               "restrictions": restrictions}
+               "restrictions": restrictions, "execution": execution_policy.freeze(execution)}
     if routes is not None or benchmark:
         details["routing_v1"] = dict(routing.freeze(mode, routes, benchmark), limits=limits)
     if review_policy != "strict":
@@ -395,6 +406,7 @@ def _reserve(registry, details, path, owner, mode, plan, items, ttl, thread_id, 
         from . import reviews, routing
         policy = details.get("routing_v1") or dict(routing.freeze(mode), limits=budget_limits(details["budgets"]))
         event = dict(host_action=proposal["handoff"], requirements_digest=digest,
+                     execution=details["execution"],
                      review_policy=details.get("review_policy", reviews.policy("strict", mode)),
                      routing_v1=policy, pins_digest=settings.layers_digest(pins))
         if current:

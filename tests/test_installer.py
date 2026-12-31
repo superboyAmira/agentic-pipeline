@@ -65,6 +65,25 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(set(archive.namelist()),
                              {"pipeline/" + p.name for p in (SOURCE / "pipeline").glob("*.py")})
         self.dist.rename(self.scratch / "unavailable")
+        imported = self.invoke(installer.sys.executable, "-I", "-S", "-c",
+                               "import importlib, json, sys\n"
+                               "sys.path.insert(0, sys.argv[1])\n"
+                               "print(json.dumps([importlib.import_module('pipeline.' + name).__file__ "
+                               "for name in sys.argv[2:]]))", self.current / "pipeline.zip", *installer.MODULES)
+        self.assertEqual(json.loads(imported), [
+            str(self.current / "pipeline.zip" / "pipeline" / (name + ".py")) for name in installer.MODULES])
+        self.assertEqual(self.invoke(installer.sys.executable, "-I", "-S", "-c",
+                                    "import sys; sys.path.insert(0, sys.argv[1]); "
+                                    "from pipeline.integration import integrate; print(integrate.__name__)",
+                                    self.current / "pipeline.zip"), "integrate\n")
+        self.assertEqual(self.invoke(installer.sys.executable, "-I", "-S", "-c",
+                                    "import sys; sys.path.insert(0, sys.argv[1]); "
+                                    "from pipeline.patches import capture_patch; print(capture_patch.__name__)",
+                                    self.current / "pipeline.zip"), "capture_patch\n")
+        self.assertEqual(self.invoke(installer.sys.executable, "-I", "-S", "-c",
+                                    "import sys; sys.path.insert(0, sys.argv[1]); "
+                                    "from pipeline import execution; print(execution.freeze()['strategy'])",
+                                    self.current / "pipeline.zip"), "auto\n")
         self.assertTrue(json.loads(self.invoke(self.cli, "evals", "mutate"))["success"])
         self.assertFalse(self.product.exists())
         self.assertTrue(json.loads(self.invoke(self.cli, "--profile", "WORK", "doctor"))["ok"])
@@ -134,6 +153,97 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(self.cli.resolve().parent, original)
         self.assertNotIn("New role guidance", (self.skill / "roles.md").read_text())
         self.install("check")
+
+    def test_registry_home_requires_rollback_and_an_existing_absolute_path(self):
+        for action in ((), ("install",), ("update",), ("check",), ("uninstall",)):
+            with self.subTest(action=action):
+                error = self.install(*action, "--registry-home", self.cwd, error=True)
+                self.assertIn("--registry-home applies only to rollback", error)
+        self.assertFalse(self.root.exists())
+        self.install()
+        old = self.current.resolve()
+        with (self.dist / "skill/roles.md").open("a") as doc:
+            doc.write("\nUpdated guidance.\n")
+        self.install("update")
+        active = self.current.resolve()
+        self.assertNotEqual(active, old)
+        missing = self.scratch / "missing"
+        for path, reason in ((missing, "registry home unavailable"), (".", "absolute registry home required")):
+            with self.subTest(path=path):
+                self.assertIn(reason, self.install("rollback", "--registry-home", path, error=True))
+                self.assertEqual(self.current.resolve(), active)
+                self.assertEqual((self.root / "previous").resolve(), old)
+        self.assertFalse(missing.exists())
+
+    def test_installed_group_survives_new_owner_and_blocks_incompatible_rollback(self):
+        self._check_group_rollback((), ())
+
+    def test_custom_registry_group_blocks_rollback_until_closed(self):
+        custom = self.scratch / "custom registry"
+        empty = self.scratch / "empty registry"
+        empty.mkdir()
+        self._check_group_rollback(("--home", custom), ("--registry-home", empty, "--registry-home", custom))
+        self.assertTrue((custom / "WORK/registry/registry.sqlite3").is_file())
+        self.assertFalse(self.product.exists())
+
+    def _check_group_rollback(self, cli_options, rollback_options):
+        from tests.test_t3 import capabilities, task
+
+        # Simulate a previous CLI missing the group reservation command.
+        module = self.dist / "pipeline/workflow_commands.py"
+        current = module.read_text()
+        module.write_text(current.replace('"reserve-group"', '"incompatible-command"'))
+        self.install()
+        old = self.current.resolve()
+        module.write_text(current)
+        self.install("update")
+        active = self.current.resolve()
+        self.assertNotEqual(old, active)
+        repo = self.cwd / "project"
+        self.invoke("git", "init", "-q", repo)
+        self.invoke("git", "-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "commit", "-qm", "initial", "--allow-empty")
+
+        def ap(*args):
+            return json.loads(self.invoke(self.cli, *cli_options, "--profile", "WORK", *args))
+
+        created = ap("new", repo, "--owner", "one", "--goal", "restart", "--mode", "from-plan",
+                     "--strategy", "shared", "--collective-acceptance", "--thread-id", "first",
+                     "--environment-id", "local", "--plan", task(1, "source") + task(2, "two"),
+                     "--routes-file", SOURCE / "examples/routes.device.json", "--route-source", "test")
+        key = created["task_id"]
+        flags = (key, "--owner", "one", "--generation", "1")
+        ap("config", *flags, "--scope", "project", "--value",
+           json.dumps(dict(steps=[dict(name="test", cmd="git diff --check")])))
+        ap("decision", *flags, "--scope", "plan", "--verdict", "approved", "--reason", "inspected")
+        ap("start", *flags, "4")
+        options = ("--host-workspace", repo, "--capabilities", json.dumps(capabilities()))
+        preview = ap("preview-group", key, *options)
+        group = ap("reserve-group", *flags, *options, "--preview", json.dumps(preview))
+        for member in group["requests"]:
+            launch = member["launch"]
+            self.assertEqual(launch["runtimeMode"], "auto")
+            self.assertEqual(launch["target"]["model"], "gpt-6.3-astra")
+            self.assertEqual(launch["target"]["options"]["reasoningEffort"], "high")
+        ap("pause", *flags, "--reason", "switch")
+        self.assertIn("active execution group", self.install("rollback", *rollback_options, error=True))
+        self.assertEqual(self.current.resolve(), active)
+        self.assertEqual((self.root / "previous").resolve(), old)
+        info = ap("recover", key)["execution"]["group"]
+        self.assertEqual(info["group_id"], group["group_id"])
+        self.assertEqual(set(info["submissions"].values()), {"unsent"})
+        jobs = [dict(request_id=request, status="not_dispatched", source="confirmed never sent")
+                for request in info["submissions"]]
+        resumed = ap("resume", key, "--owner", "two", "--generation", "1", "--thread-id", "second",
+                     "--environment-id", "local", "--jobs", json.dumps(jobs))
+        self.assertEqual(resumed["generation"], 2)
+        new = (key, "--owner", "two", "--generation", "2")
+        for job in jobs:
+            ap("discard", *new, "--request-id", job["request_id"], "--reason", "unsent")
+        ap("abandon", *new, "--confirm-stopped", "--reason", "test complete")
+        self.install("rollback", *rollback_options)
+        self.assertEqual(self.current.resolve(), old)
+        self.assertEqual({p.name for p in repo.iterdir()}, {".git"})
 
     def inject_activation_fault(self):
         # Let staging pass and force a readiness failure after the actual switch.
@@ -375,7 +485,7 @@ class InstallerTests(unittest.TestCase):
         updated = self.current.resolve()
         self.assertNotEqual(original, updated)
         with zipfile.ZipFile(updated / "pipeline.zip") as archive:
-            for name in ("budgets", "guidance", "receipts", "reviews", "operations", "routing"):
+            for name in ("budgets", "guidance", "receipts", "review_packet", "reviews", "operations", "routing"):
                 self.assertIn("pipeline/" + name + ".py", archive.namelist())
         self.assertIn("--request-id", self.invoke(self.cli, "receipt", "--help"))
         self.assertIn("--routes", self.invoke(self.cli, "new", "--help"))

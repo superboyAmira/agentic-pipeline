@@ -7,6 +7,7 @@ Callers own state transitions, resource naming, and lease generation allocation.
 """
 
 import fcntl
+import json
 import os
 from pathlib import Path
 import re
@@ -148,6 +149,47 @@ class Fence:
     resource: str
     owner: str
     generation: int
+
+
+@dataclass(frozen=True)
+class AttemptState:
+    slot_active: bool
+    creditable: bool
+    needs_change_resolution: bool
+
+
+def attempt_state(job):
+    """Project host liveness, result evidence and outstanding changes separately.
+
+    Unknown statuses keep their slot. Legacy failed writers require disposition
+    even without a recorded delta. Read-only failures can require disposition
+    without owning any edits. Credit never substitutes for parent acceptance.
+    """
+    from .recovery import TERMINAL_JOBS
+
+    status = job["status"]
+    details = json.loads(job["details"])
+    active = status not in TERMINAL_JOBS
+    disposed = details.get("disposition") is not None
+    problems = details.get("problems", [])
+    credit = (status == "completed" and not disposed and not problems
+              and not details.get("route_mismatch") and details.get("result", status) == "completed")
+    changes = (details.get("scope") or details.get("changed_files") or "changed inputs" in problems
+               or job["role"] in ("implementer", "fixer", "docs"))
+    unresolved = (not active and not disposed and status != "not_dispatched"
+                  and (details.get("needs_change_resolution") is True or not credit and bool(changes)))
+    return AttemptState(active, credit, unresolved)
+
+
+def active_slots(db, task_id):
+    from .recovery import unresolved
+
+    return [dict(job) for job in unresolved(db, task_id)]
+
+
+def change_blockers(db, task_id):
+    rows = db.execute("SELECT * FROM agents WHERE task_id=? ORDER BY rowid", (task_id,))
+    return [dict(job) for job in rows if attempt_state(job).needs_change_resolution]
 
 
 def private_dir(path: Path) -> Path:

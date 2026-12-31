@@ -112,9 +112,24 @@ A new independent task can reuse a clean, free checkout. For a dirty or
 occupied checkout the skill requests a T3 worktree and verifies it before
 binding. Dependent work needs an explicit base and integration choice.
 Uncommitted changes stay in place. Stop on a missing checkout. Reserve
-shared resources such as ports and databases separately. Serialize writers
-unless the host supplies independent change attribution for each attempt.
-Read-only reviews may run concurrently.
+shared resources such as ports and databases separately.
+
+For planned Step 4 work choose `new --strategy auto|shared|isolated|sequential`.
+Automatic selection shares a checkout only with trustworthy host attribution
+or explicit `--collective-acceptance`. Otherwise it uses proven native worktrees
+or runs one writer at a time. Use `--require-isolation` to prevent shared
+parallelism. A dependency or one ready item always runs sequentially.
+Inspect `ap execution "$id"` and follow the [group commands](skill/workflow.md#step-4-groups)
+for preview, fenced reservation, native launches, integration and acceptance.
+Reviewers use parent-prepared packets without shell access. The only tool
+exception is [retrieving a truncated external review message](skill/roles.md#truncated-external-review)
+with parent-verified T3 delivery and page evidence.
+
+Stop work before rollback. The installer checks the default product root
+for active group tasks across profiles. Supply `./install.sh rollback
+--registry-home "$product"` for a custom CLI `--home`, repeating the option
+for each additional root. Leave protected tasks on the current release
+through closure. Rollback keeps registries, artifacts and working copies.
 
 Follow [the workflow](skill/workflow.md) for task creation, budgets, stage
 gates and local delivery. Apply task constraints, repository rules and CI,
@@ -149,7 +164,7 @@ Keep secrets and transcripts out of inputs. Pattern-based redaction has limits.
 | --- | --- |
 | `ap worktrees`, `ap cleanup --dry-run` | Inspect reservations and cleanup candidates without deletion |
 | `ap doctor`, `ap backup` | Check integrity or back up SQLite |
-| `ap stats`, `ap stats AL-007`, `ap stage-report AL-007` | Inspect usage and coverage. Missing measurements stay unknown |
+| `ap stats`, `ap stats AL-007`, `ap stage-report AL-007` | Inspect usage and coverage. Task operations include native writer and reviewer peak, overlap, permission waits and local phase durations. Missing measurements stay unknown |
 | `ap dashboard` | Write a private offline HTML snapshot and return its path |
 | `ap import "$repo"`, `ap imports list` | Quarantine bounded legacy evidence for manual reconciliation. Originals stay in place |
 | `ap evals --help` | Record and compare offline cases in disposable clones |
@@ -168,8 +183,13 @@ no automatic restore or deletion of working files.
 | Transactions and private storage | [Registry](pipeline/registry.py), [artifacts](pipeline/artifacts.py), [privacy](pipeline/privacy.py) |
 | Ownership and resumption | [Lifecycle](pipeline/lifecycle.py), [recovery](pipeline/recovery.py), [workspace](pipeline/workspace.py) |
 | Workflow and T3 | [Stages](pipeline/workflow.py), [dispatch](pipeline/dispatch.py), [routing](pipeline/t3.py), [batches](pipeline/batch.py) |
+| Step 4 groups | [Execution policy](pipeline/execution.py), [isolated patches](pipeline/patches.py), [integration](pipeline/integration.py) |
+| Review and measurement | [Review packets](pipeline/review_packet.py), [operations](pipeline/operations.py) |
 | Verification | [Configuration](pipeline/config.py), [policy](pipeline/policy.py), [checks](pipeline/checks.py), [evidence](pipeline/verification.py) |
 | Reports and migration | [Analytics](pipeline/analytics.py), [dashboard](pipeline/dashboard.py), [evals](pipeline/evals.py), [import](pipeline/legacy.py) |
+
+See the [execution modes plan](docs/plans/20261230-execution-modes.md)
+and [execution validation results](docs/execution-validation.md).
 
 Run from the distribution checkout with Git metadata available.
 

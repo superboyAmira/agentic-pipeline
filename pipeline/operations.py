@@ -3,8 +3,9 @@ from collections import Counter, defaultdict
 import json
 import math
 
-from . import lifecycle
+from . import dispatch, lifecycle, receipts, recovery, routing, t3
 from .privacy import REDACTED
+from .registry import change_blockers
 
 REVIEW = ("5", "6", "7", "8")
 
@@ -29,6 +30,242 @@ def union_seconds(intervals):
             total += end - previous
         previous = max(end, previous) if previous is not None else end
     return total
+
+
+def concurrency(intervals):
+    """Sweep half-open native runs. Triple overlap contributes once to wall time."""
+    seconds = union_seconds(intervals)
+    if seconds is None:
+        return dict(active_s=None, peak=None, overlap_s=None)
+    edges = Counter()
+    for start, end in intervals:
+        edges[start] += 1
+        edges[end] -= 1
+    active = peak = overlap = 0
+    previous = None
+    for stamp, delta in sorted(edges.items()):
+        if active >= 2:
+            overlap += stamp - previous
+        active += delta
+        peak = max(active, peak)
+        previous = stamp
+    return dict(active_s=seconds, peak=peak, overlap_s=overlap)
+
+
+def group_status(db, task_id, group):
+    key = group["group_id"]
+    states = dispatch.submission_state(db, task_id, key)
+    events = {r[0] for r in db.execute("""SELECT kind FROM events WHERE task_id=?
+        AND kind IN ('accepted','integration_intent_v1','integration_finished_v1')
+        AND json_extract(details,'$.group_id')=?""", (task_id, key))}
+    if "accepted" in events:
+        state = "accepted"
+    elif "ambiguous" in states.values():
+        state = "ambiguous"
+    elif any(s not in ("unsent", "running", "completed") for s in states.values()):
+        state = "failed"
+    elif "running" in states.values():
+        state = "running"
+    elif "unsent" in states.values():
+        state = "reserved"
+    elif "integration_finished_v1" in events:
+        state = "integrated"
+    elif "integration_intent_v1" in events:
+        state = "integrating"
+    else:
+        state = "settled"
+    method = ("individual patches" if group["mode"] == "isolated" else
+              "collective" if group["collective"] else
+              "host changedFiles" if group["require_changed_files"] else "single writer delta")
+    return dict(group_id=key, run_id=group["run_id"], mode=group["mode"], reason=group["reason"],
+                attribution=method, warning=group.get("attribution"), state=state, submissions=states,
+                positions=[m["number"] for m in group["members"]],
+                patch_checks=(group.get("worktree") or {}).get("only"))
+
+
+def execution_status(db, task_id):
+    row = db.execute("SELECT json_extract(details,'$.execution') FROM tasks WHERE id=?", (task_id,)).fetchone()
+    if not row:
+        raise ValueError("unknown task")
+    latest = db.execute("""SELECT details FROM events WHERE task_id=? AND kind='execution_group_v1'
+                           ORDER BY id DESC LIMIT 1""", (task_id,)).fetchone()
+    blockers = change_blockers(db, task_id)
+    return dict(policy=json.loads(row[0]) if row[0] else None,
+                group=group_status(db, task_id, json.loads(latest[0])) if latest else None,
+                unresolved_changes=[j["request_id"] for j in blockers[:12]], more_changes=len(blockers) > 12)
+
+
+def settlements(db, task_id):
+    """Keep the ordered takeover and result evidence for each unique request."""
+    records = defaultdict(list)
+    owners = {}
+    for task, run, generation, kind, raw in db.execute("""SELECT e.task_id,e.run_id,r.generation,e.kind,e.details
+            FROM events e LEFT JOIN runs r ON r.id=e.run_id AND r.task_id=e.task_id AND r.generation=e.generation
+            WHERE (? IS NULL OR e.task_id=?) AND (e.kind IN ('new','resume')
+            OR e.kind='agent_result' AND json_type(e.details,'$.settlement_v1')='object')
+            ORDER BY e.id""", (task_id, task_id)):
+        if kind == "new":
+            owners[task] = (run, generation) if task not in owners else None
+            continue
+        event = json.loads(raw)
+        if not isinstance(event, dict):
+            event = {}
+        # Follow every handoff, including resumes with no unresolved jobs. A
+        # broken chain cannot authenticate this or any later adoption.
+        if kind == "resume":
+            if (not run or type(generation) is not int or not isinstance(event.get("jobs"), list)
+                    or owners.get(task) != (event.get("previous_run"), generation - 1)):
+                owners[task] = None
+            else:
+                owners[task] = (run, generation)
+        if owners.get(task) != (run, generation):
+            generation = None
+        jobs = event.get("jobs") if kind == "resume" else [event]
+        if not isinstance(jobs, list):
+            continue
+        for job in jobs:
+            if isinstance(job, dict) and isinstance(job.get("request_id"), str):
+                records[task, job["request_id"]].append((kind, run, generation, event.get("previous_run"), job))
+    return records
+
+
+def _settlement(agent, details, events):
+    """An adoption may complete or replay exactly one matching takeover proof."""
+    if not events or len(events) > 2:
+        return
+    kind, run, generation, previous, proof = events[0]
+    if kind == "agent_result":
+        if len(events) == 1 and run == agent["run_id"] and not proof.get("adopt"):
+            return proof["settlement_v1"]
+        return
+    if kind != "resume" or previous != agent["run_id"] or not run or run == previous or generation is None:
+        return
+    recovered = proof.get("settlement_v1")
+    try:
+        t3.terminal_result(proof)
+        identities = receipts.identities(agent, proof)
+    except ValueError:
+        return
+    if recovered is not None and (not isinstance(recovered, dict) or not receipts.complete(agent, proof, identities)
+                                  or recovered.get("host_status") != proof["status"]):
+        return
+    if len(events) == 1:
+        return recovered
+    kind, owner, result_generation, _, result = events[1]
+    receipt = details.get("receipt_v1")
+    if (kind != "agent_result" or not owner or result_generation is None or result_generation < generation
+            or (owner == run) != (result_generation == generation)
+            or not isinstance(receipt, dict) or result.get("adopt") is not True
+            or result.get("agent_id") != agent["id"] or proof["status"] != "completed"
+            or result.get("host_status") != "completed" or result["settlement_v1"].get("host_status") != "completed"
+            or receipt.get("generation") != result_generation or receipt.get("event") != result
+            or recovered is not None and recovered != result["settlement_v1"]):
+        return
+    return result["settlement_v1"]
+
+
+def native_timing(agent, details, records):
+    """Expose only timing for the bound native run. Never copy permission bodies."""
+    record = _settlement(agent, details, records.get((agent["task_id"], agent["request_id"])))
+    if (not isinstance(record, dict) or record != details.get("settlement_v1")
+            or agent["status"] not in recovery.TERMINAL_JOBS or agent["status"] == "not_dispatched"):
+        return
+    ids = record.get("identities")
+    if (not isinstance(ids, dict) or any(not agent[k] or REDACTED in agent[k] or agent[k] != ids.get(k)
+            for k in ("t3_task_id", "thread_id", "t3_run_id"))
+            or ids.get("environment_id") != agent["environment_id"]):
+        return
+    start, end = record.get("started"), record.get("ended")
+    if not valid_window(start, end):
+        return
+    waits = record.get("permission_waits")
+    intervals = None
+    if isinstance(waits, list):
+        intervals = []
+        for wait in waits:
+            if (not isinstance(wait, dict) or not valid_window(wait.get("requested"), wait.get("resolved"))
+                    or not start <= wait["requested"] <= wait["resolved"] <= end):
+                intervals = None
+                break
+            intervals.append((wait["requested"], wait["resolved"]))
+    return dict(started=start, ended=end, permission_waits=intervals)
+
+
+def _activity(rows):
+    """Reservations, received running statuses and measured runs are distinct."""
+    attempted = [a for a in rows if a["status"] != "not_dispatched"]
+    measured = [a for a in attempted if a["timing"]]
+    intervals = [(a["timing"]["started"], a["timing"]["ended"]) for a in measured]
+    complete = len(intervals) == len(attempted)
+    waits = [a["timing"]["permission_waits"] for a in measured]
+    wait_s = None
+    if waits and complete and None not in waits:
+        observed = [pair for pairs in waits for pair in pairs]
+        wait_s = union_seconds(observed) if observed else 0
+    counts = [a["input_tokens"] + a["output_tokens"] for a in attempted
+              if a["usage_coverage"]["status"] == "complete"
+              and a["input_tokens"] is not None and a["output_tokens"] is not None]
+    return dict(**concurrency(intervals if complete else []), measured=len(intervals), expected=len(attempted),
+                open_reservations=sum(a["status"] not in recovery.TERMINAL_JOBS for a in rows),
+                running=sum(a["status"] == "running" and not a["stopping"] for a in rows),
+                permission_wait_s=wait_s, waits_measured=sum(w is not None for w in waits),
+                usage=dict(measured=len(counts), expected=len(attempted),
+                           total_tokens=sum(counts) if counts and len(counts) == len(attempted) else None,
+                           known=sum(counts) if counts else None))
+
+
+def _phases(db, task_id, groups):
+    """Count each logical attempt once. Only unique, same-run boundaries measure time."""
+    boundaries = dict(preparation=("submission_started_v1", "agent_result"),
+                      integration=("integration_intent_v1", "integration_finished_v1"),
+                      verification=("check_started", "check_finished"))
+    phases = {name: defaultdict(list) for name in boundaries}
+    isolated = {request: g["group_id"] for g in groups if g["mode"] == "isolated"
+                for request in g["submissions"]}
+    current = None
+    members = set()
+    for kind, run, stamp, raw in db.execute("""SELECT kind,run_id,created_at,details FROM events
+            WHERE task_id=? AND kind IN ('execution_group_v1','accepted','integration_rejected_v1','discard',
+            'submission_started_v1','agent_result','integration_intent_v1','integration_finished_v1',
+            'check_started','check_finished')
+            ORDER BY id""", (task_id,)):
+        event = json.loads(raw)
+        group = event.get("group_id")
+        request = event.get("request_id")
+        if kind == "execution_group_v1":
+            current = group
+            members = {member["request_id"] for member in event.get("members", [])}
+        elif kind == "discard":
+            # Recovery still requires an explicit discard for each invalidated
+            # peer. A repair has its own request and cannot retire the group.
+            if request in members:
+                members.remove(request)
+                if not members:
+                    current = None
+        elif kind in ("accepted", "integration_rejected_v1"):
+            if group == current:
+                current = None
+        elif kind in ("submission_started_v1", "agent_result"):
+            if request in isolated and (kind == "submission_started_v1" and group == isolated[request]
+                                        or kind == "agent_result" and event.get("patch_start_v1")):
+                phases["preparation"][request].append((kind, stamp, run, isolated[request]))
+        elif kind.startswith("integration_"):
+            phases["integration"][group].append((kind, stamp, run, group))
+        elif event.get("verification_id"):
+            phases["verification"][event["verification_id"]].append((kind, stamp, run, current))
+    result = {}
+    for phase, records in phases.items():
+        intervals = []
+        for key, pair in records.items():
+            if not key or tuple(item[0] for item in pair) != boundaries[phase]:
+                continue
+            (_, start, run, group), (_, end, owner, target) = pair
+            if run and run == owner and group == target and valid_window(start, end):
+                intervals.append(dict(run_id=run, group_id=group, id=key, started=start, ended=end))
+        result[phase] = dict(intervals=intervals, expected=len(records), measured=len(intervals),
+                             seconds=union_seconds([(i["started"], i["ended"]) for i in intervals])
+                             if len(intervals) == len(records) else None)
+    return result
 
 
 def _inside(run, start, end, until):
@@ -84,7 +321,7 @@ def _attempts(rows, elapsed, runs, task, until, evidence, reviewed):
                 and r["role"] not in (None, REDACTED) for r in rows)
     retries = sum(r["attempt"] > 1 for r in rows) if known else None
     repair = sum(r["role"] == "fixer" for r in rows) if known else None
-    return dict(attempts=len(rows), active_agents=sum(r["status"] == "running" for r in rows),
+    return dict(attempts=len(rows), active_agents=sum(r["status"] == "running" and not r["stopping"] for r in rows),
                 dispatch_pending=sum(r["status"] == "dispatch_pending" for r in rows),
                 retries=retries, repair_attempts=repair,
                 rework_ratio=repair / len(rows) if rows and known else None,
@@ -131,6 +368,17 @@ def measure(db, task, sessions, now):
         return metrics
 
     result = group(task["agents"])
+    groups = [group_status(db, key, json.loads(r[0])) for r in db.execute(
+        "SELECT details FROM events WHERE task_id=? AND kind='execution_group_v1' ORDER BY id", (key,))]
+    members = defaultdict(list)
+    for agent in task["agents"]:
+        members[agent["group_id"]].append(agent)
+    for entry in groups:
+        entry["writers"] = _activity(members[entry["group_id"]])
+    result.update(groups=groups, phases=_phases(db, key, groups),
+                  writers=_activity([a for a in task["agents"] if a["role"] in routing.WRITERS]),
+                  reviewers=_activity([a for a in task["agents"] if a["role"] in routing.REVIEWS]),
+                  native=_activity(task["agents"]), reservation_s=result["agent_active_s"])
     parent = _share(task["parents"], task["total_tokens"]) if complete else None
     limits = lifecycle.budget_limits(json.loads(db.execute("SELECT details FROM tasks WHERE id=?",
                                                           (key,)).fetchone()[0]).get("budgets", {}))

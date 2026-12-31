@@ -94,8 +94,14 @@ It cannot prove coverage of the checkout or replace the parent gate.
    `config set`, `unset` and `edit` via versioned pip, Python or uv.
    Stop on a changed pin or unsafe command. A local override cannot repair
    a broken baseline.
-3. The parent runs `mutate verify` with no filters, after all children are
-   reconciled. Read every result and the stored check artifact. Require a
+3. Reconcile all outstanding children, including writers and fixers, before
+   the parent runs `mutate verify` with no filters. For review steps, verify
+   **before** dispatching any review packets. Keep that verification current
+   through review and finish. Reconcile reviewers when they return without
+   automatically verifying again. Every new verification invalidates existing
+   packets even on an unchanged tree. If a recheck is needed, run the full
+   gate, rebuild any required index and obtain fresh reviews before finish.
+   Read every result and the stored check artifact. Require a
    fresh full pass with `green=true`, zero exit and all mandatory checks run.
    Run, HEAD, fingerprint and config must match before and after verification.
    All applicable settings layers, including shared ones, must stay current
@@ -156,7 +162,11 @@ Store the complete text using `mutate plan --plan "$plan"`. Use
 Each unfinished section starts with a `**Files:**`, `Files:` or `**Files**:`
 block. Use contiguous `- Create:`, `- Modify:`, `- Delete:`, `- Test:` or
 `- Create / Modify:` entries with individually backticked paths separated
-by commas. Do not repeat file entries later in the section.
+by commas. Add `- Read:` for inputs and `- Resources:` for exclusive
+resources such as `port:8080`, `db:test` or `build:out` using the same
+backtick syntax. Keep all effects in the leading block. Declare shared
+test files under a single writer. Use `Parallel group: none` after the
+block for unknown effects. Do not repeat file entries later in the section.
 
 Apply these rules to every Files path and writer `--file` argument.
 
@@ -180,29 +190,146 @@ Apply these rules to every Files path and writer `--file` argument.
   work. For each unfinished section check its leading Files block, safe
   paths and dependencies on earlier sections only. Existing work items must
   be untouched and match the unfinished section numbers in order.
-  Reserve two independent `plan-review` attempts with distinct host
-  tasks, one `--lens completeness`, one `--lens scope`. Hold inputs stable
+  Run full verification on the initial plan. Then reserve two independent
+  `plan-review` attempts with distinct host tasks, one `--lens completeness`,
+  one `--lens scope`. Use the prepared
+  [review packets](roles.md#review-packets) for both. Where needed, include
+  parent-approved source ranges via `dispatch --review-context`. Hold inputs stable
   through both reports. Adjudicate findings against the current plan. When
   changes are needed and jobs are idle, use
   `mutate plan --revise --plan "$replacement"`. This consumes one revision
-  and retains prior versions. Inspect the new plan, rerun **both** lenses
-  and verify fixes. For every version, including the first, wait for both
-  fresh completed records on the same inputs, resolve findings and revalidate
-  policy. Only then record
+  and retains prior versions. Inspect the revised plan and run fresh full
+  verification before dispatching **both** lenses again. For every version,
+  including the first, wait for both fresh completed records on the same
+  inputs, resolve findings and revalidate policy. Only then record
   `mutate decision --scope plan --verdict approved --reason "$basis"` for
   that version. An earlier approval cannot cover a later reviewer result.
   Stop if approval is missing or superseded. If `finish 3` rejects the plan,
-  stay at 3, revise it and repeat both reviews and approval.
+  stay at 3, revise it, reverify and repeat both reviews and approval.
+
+## Step 4 groups
+
+For a new planned task use `--strategy auto` unless the user chose a
+specific policy. Keep device routes and access separate from this choice.
+For example, with an approved plan, device profile and collective acceptance
+authorized for independent work, use the following in the bound parent.
+
+```bash
+ap new "$host_workspace" --mode from-plan --goal "$goal" --owner "$owner" \
+  --thread-id "$thread_id" --environment-id "$environment_id" --plan "$plan" \
+  --strategy shared --collective-acceptance --routes-file "$routes" --route-source "$approval_ref"
+# Set id and generation and initialize mutate from SKILL.md. Check requirements first.
+mutate decision --scope plan --verdict approved --reason "$basis"
+mutate start 4
+ap execution "$id"
+```
+
+Use the same creation call with `--strategy isolated` and no collective
+flag for individually attributed patches. Use `--strategy sequential` to
+run each item alone. Include task-specific budgets and acceptance checks
+at creation. Never enable collective acceptance implicitly. It permits
+an aggregate scope check and cannot prove individual authorship. Never
+advertise `canAttributeChangedFiles` without independent host evidence.
+Use `--require-isolation` with auto to exclude shared parallelism.
+
+Inspect the plan, dependency barrier, disjoint writes, reads, exclusive
+resources and available slots before each group. At most three independent
+writers may start. One ready item runs sequentially in the parent checkout,
+even after uncommitted integration. Use `preview-group` and `reserve-group`
+for every planned implementer with an execution policy, including retries,
+singletons and sequential execution selected by `auto`. Host attribution
+does not permit direct dispatch. For two or more eligible items an
+unavailable explicit strategy blocks launch. Auto records the chosen mode
+and reason. Keep the selected mode fixed through recovery.
+
+For native isolation first obtain the [clean probe](roles.md#native-worktree-evidence).
+Keep the original checkout permissions and file creation policy for the
+parent CLI and child worktrees. If private logs need a separate `umask`,
+scope it to creating the output files outside the checkout in a subshell.
+Run Pipeline commands from the original shell. Integration checks exact
+file modes, including permissions that Git patches do not encode.
+Set `worktree` to its evidence JSON. Leave it unset when no probe is needed.
+Use the same host data, per-writer estimate and retry rationale on both calls.
+Inspect the preview including members, files, deferrals, baseline, reason,
+attribution, target and budget before reserving.
+
+```bash
+inputs=(--capabilities "$caps" --host-workspace "$host_workspace")
+if [[ -n ${worktree:-} ]]; then inputs+=(--worktree "$worktree"); fi
+if [[ -n ${estimate:-} ]]; then inputs+=(--estimate "$estimate"); fi
+if [[ -n ${retry_reason:-} ]]; then inputs+=(--retry-reason "$retry_reason"); fi
+preview=$(ap preview-group "$id" "${inputs[@]}") || exit 1
+printf '%s\n' "$preview"
+# After inspection, retain the exact JSON. Stale previews require a fresh decision.
+printf '%s' "$preview" | mutate reserve-group "${inputs[@]}" --preview -
+```
+
+1. Take `group` from `group_id`. The closed `requests` list reserves
+   every member. For each original `request_id` set `request` and call
+   `mutate begin-submission --group-id "$group" --request-id "$request"`
+   once immediately before the native call. Verify the returned scope
+   and launch fields. Add the bounded writer task, launch asynchronously
+   and record its typed running receipt immediately as in roles.md.
+   For isolation bind the clean native child checkout before any edit.
+   Send every group member before waiting. Never add another writer.
+   Stop submitting on ambiguity or launch failure and use recovery.md.
+2. Follow T3 completion notifications. Record each native terminal receipt
+   in any order. Inspect problems, pending dispositions and residual edits
+   with `ap recovery "$id"` and `ap execution "$id"`. Inspect the actual
+   working trees, staged, unstaged, ignored and untracked paths. A failed
+   group needs reconciliation before retry. Preserve every checkout.
+3. After all writers complete successfully run **one** parent gate.
+   For shared or sequential use `mutate verify`. For isolated use
+   `mutate integrate --group-id "$group"`. The latter checks the saved
+   patches, preflights the ordered combination, journals the intent,
+   applies it to the parent and runs full verification. Do not manually
+   apply patches. Inspect the combined diff, all required checks and
+   applicable criteria for every group member. On a failed gate inspect
+   and repair within scope, then run fresh full verification. For isolated
+   failures follow [isolated group recovery](#isolated-group-recovery).
+4. On a fresh pass and parent approval run
+   `mutate accept-group --group-id "$group" --reason "$basis"`.
+   Require `accepted=true` for the entire group. Inspect `ready` and
+   recompute the next preview on the new baseline. Clear stale probe
+   evidence. Never commit just to enable another parallel group.
+
+### Isolated group recovery
+
+Use `mutate reject-group --group-id "$group" --reason "$basis"` only as
+the live owner after a failed preflight leaves the saved patches unusable.
+Confirm the latest isolated group is still at `preflight`, all members
+completed successfully, no jobs or checks are running and the parent is
+at the exact clean baseline. Reconcile failed or unfinished attempts in
+[recovery](recovery.md#interrupted-groups). Never reject after integration
+intent, integration or an acceptance decision.
+
+Rejection records `integration_rejected_v1`, marks all attempts in the
+group failed with a disposition and returns their items to `retry`. It
+preserves checkouts, receipts and patches. Verification becomes stale and
+spent attempts still count. Count `task_retries` before retrying and obtain a
+fresh preview and reservation within the remaining budgets. At exhaustion
+checkpoint and report partial.
+
+After integration, inspect the latest full verification on the current
+parent tree. A failed full gate or a pass with an unmet critical criterion
+for the task or a group member permits a scoped repair. Advisory criteria
+and obligations for later items do not qualify. Count `verify_repairs`
+before repair. Dispatch a `fixer` in the parent checkout for the affected
+`--item-id` with `--file` limited to its planned paths.
+
+If the fixer returns partial, inspect its edits and follow the
+[discard procedure](roles.md#launch-and-typed-host-transfer). After
+reconciliation retry the fixer for that same item within retry and spend
+limits, even if the tree now passes. This retry does not reopen other
+members. Require a successful fixer and a fresh full `mutate verify`
+before `accept-group`. Never reapply the patches.
 
 ## Implementation and review
 
-- **4** Use `ap batch "$id"`. Dispatch one implementer per ready item.
-  Run sequentially unless the host meets the file attribution contract in
-  roles.md. Only run disjoint independent items together within the returned
-  prefix and budgets, at most three. Serialize dependent work and shared resources.
-  Inspect staged, unstaged and untracked changes against each brief, run
-  full verification and explicitly accept each completed item with
-  `mutate accept --item-id "$item" --reason "$basis"`. Recompute the batch.
+- **4** Follow Step 4 groups for planned tasks with an execution policy,
+  including single-item groups. For legacy tasks or quick mode inspect
+  `ap batch "$id"`, use the individual dispatch protocol in roles.md,
+  verify and use `mutate accept --item-id "$item" --reason "$basis"`.
   At `finish 4` the current tree fingerprint must match the last parent-accepted
   verification. A later green check cannot authorize extra edits.
   Never rerun accepted items. A direct quick fix with no attempts is accepted
@@ -212,7 +339,12 @@ Apply these rules to every Files path and writer `--file` argument.
 - **5** Run all five lenses in roles.md. **6** Run dedicated `smells`.
   **7** Run independent `external-review`. **8** Run fresh `implementation`
   and `quality` reviews focused on integration and unresolved risks.
-  Start each on green evidence. While idle, before the first dispatch in
+  Start each on green evidence. Use [review packets](roles.md#review-packets)
+  without tools for every lens. Only a marked Astra external review can
+  [retrieve its truncated incoming message](roles.md#truncated-external-review).
+  Bind that delivery on the running receipt and prove the actual pages at settlement. Prefer direct
+  launch. Both delivery methods require the exact `launch.task` and a fresh
+  reviewer per attempt. While idle, before the first dispatch in
   each round, build the index using the review-only range rules above when
   applicable. Use `mutate review-index --impact behavior` for behavior changes
   (other impacts include logic, contract, refactor, docs and broad).
@@ -221,6 +353,13 @@ Apply these rules to every Files path and writer `--file` argument.
   (skip-worktree) block review. Preserve edits and stop for resolution.
   Inspect the private patch, omissions, paths, untracked files and delta via
   `ap artifact "$id"` and `ap artifact "$id" --name "$name"`.
+  For unchanged dependencies missing from the comparison, select exact
+  source lines under the task and plan permissions and include them on
+  the first dispatch or a permitted retry using
+  [`--review-context`](roles.md#review-packets). Inspect the resulting
+  `excerpts` and require coverage. A reviewer can flag material gaps but
+  cannot authorize paths. Unrelated unknowns are outside the assigned lens.
+  Preserve retry limits, current checks and the full change under review.
   Reviewer dispatch and finish require the active step's index matching
   task, run, HEAD, fingerprint and configuration. After takeover or changed
   inputs, verify again, rebuild the index and rerun all required roles.
@@ -262,8 +401,9 @@ a plan revision at 3 or an authorized scoped fixer at 4, 4.5 or 5 through 9.
 Inspect the fix and reconcile all children. Start a new full verification
 after the finding, its latest confirmation and all repairs, including repair
 counter bumps, plan revisions and fixer results. Only then record `fixed`
-with green evidence. Rerun every mandatory role for the active step on fresh
-inputs. Open or confirmed findings block advancement.
+with green evidence. Rebuild any required index and rerun every mandatory
+review role on fresh packets bound to that verification. Open or confirmed
+findings block advancement.
 
 Mark only genuine low-risk suggestions with
 `mutate finding --suggestion --severity minor --summary "$issue"`.

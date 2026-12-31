@@ -6,13 +6,267 @@ import sqlite3
 from unittest.mock import patch
 from urllib.parse import unquote
 
-from pipeline import cli, dispatch, guidance, receipts, recovery, verification
-from pipeline.registry import Registry
+from pipeline import cli, dispatch, guidance, patches, receipts, recovery, verification
+from pipeline.registry import Registry, active_slots, attempt_state, change_blockers
 from tests.test_dispatch import PipelineFixture
-from tests.test_t3 import settled
+from tests.test_integration import IsolatedFixture
+from tests.test_t3 import settled, task
+
+
+class IsolatedReceiptTests(IsolatedFixture):
+    def setUp(self):
+        super().setUp()
+        self.start()
+        self.launch()
+        self.source = self.children[0] / "source"
+        self.source.write_text("implemented\n")
+
+    def assert_rejection(self, category):
+        event = self.finish_child(0)
+        self.assertEqual(event["status"], "failed")
+        self.assertIn("isolated patch rejected", event["problems"])
+        self.assertEqual(event["patch_rejection_v1"], category)
+        self.assertNotIn("individual_patch_v1", event)
+        self.assertNotIn("edit_v1", event)
+        with patch.object(patches, "attest", side_effect=AssertionError):
+            self.assertEqual(self.finish_child(0), event)
+        row = self.db.execute("SELECT details FROM agents WHERE request_id=?",
+                              (self.jobs[0]["request_id"],)).fetchone()
+        self.assertNotIn("private-marker", row[0])
+        self.assertNotIn("private-marker", json.dumps(event))
+
+    def test_check_failure_does_not_record_output(self):
+        result = dict(status="fail", failed=["test"], steps=[dict(name="test", output="private-marker")])
+        with patch.object(patches.checks, "run_checks", return_value=result):
+            self.assert_rejection("checks_failed")
+
+    def test_workspace_drift_during_checks(self):
+        def mutate(*args, **kwargs):
+            self.source.write_text("private-marker\n")
+            return dict(status="pass")
+
+        with patch.object(patches.checks, "run_checks", mutate):
+            self.assert_rejection("workspace_drift")
+
+    def test_reverted_patch_during_checks_is_drift(self):
+        def revert(*args, **kwargs):
+            self.source.write_bytes(self.file.read_bytes())
+            return dict(status="pass")
+
+        with patch.object(patches.checks, "run_checks", revert):
+            self.assert_rejection("workspace_drift")
+
+    def test_invalid_evidence_does_not_classify_or_store_exception_text(self):
+        error = OSError("individual patch checks failed /private-marker/" + "x" * 5000)
+        with patch.object(patches, "attest", side_effect=error):
+            self.assert_rejection("invalid_evidence")
+
+
+class ReviewCancellationTests(PipelineFixture):
+    def test_checkout_projection_binds_only_native_thread_and_run_fields(self):
+        native = dict(thread=dict(threadId="child", branch="side", worktreePath="/work", title="private"),
+                      recentRuns=[dict(runId="run", status="running", note="private")],
+                      items=[dict(text="private")])
+        host = receipts.project(dict(**self.ids, checkout=native))["host"]
+        self.assertNotIn("private", json.dumps(host))
+        self.assertEqual(host["checkout"]["thread"]["branch"], "side")
+        digest = receipts.digest(host, "running", None, None, None, False)
+        host["checkout"]["thread"]["worktreePath"] = "/other"
+        self.assertNotEqual(receipts.digest(host, "running", None, None, None, False), digest)
+        with self.assertRaises(ValueError):
+            receipts.project(dict(**self.ids, checkout=dict(native, recentRuns=[])))
+
+    def test_native_settlement_rejects_wrong_model_without_releasing_credit(self):
+        raw = dict(host=settled(**self.ids), observed=self.foreign, summary="done", metrics={"inputTokens": 12})
+        for _ in range(2):
+            with patch("sys.stdin", StringIO(json.dumps(raw))):
+                result = self.invoke(receipts.submit, request_id=self.request)
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["host_status"], "completed")
+            self.assertIn("route mismatch", result["problems"])
+            self.assertEqual(result["settlement_v1"]["reported"]["inputTokens"], 12)
+            self.assertNotIn("provider_failure_v1", result)
+            self.assertNotIn("reviewer_v1", result)
+        job = self.db.execute("SELECT * FROM agents").fetchone()
+        self.assertFalse(attempt_state(job).creditable)
+        self.assertFalse(active_slots(self.db, self.task))
+        self.assertFalse(change_blockers(self.db, self.task))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM events WHERE kind='agent_result'").fetchone()[0], 1)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM usage").fetchone()[0], 1)
+        with self.assertRaises(ValueError):
+            self.submit("completed", raw["host"], self.route)
+
+    def test_unexpected_reported_write_blocks_clean_discard_without_storing_path(self):
+        host = settled("interrupted", **self.ids, changedFiles=["NEVER_STORE"])
+        result = self.invoke(dispatch.record, request_id=self.request, host=host)
+        self.assertIn("changed inputs", result["problems"])
+        self.assertNotIn("disposition", result)
+        self.assertFalse(active_slots(self.db, self.task))
+        self.assertEqual(len(change_blockers(self.db, self.task)), 1)
+        self.assertNotIn("NEVER_STORE", "\n".join(self.db.iterdump()))
+
+    def stopped_with_changes(self, native, status):
+        self.report(self.job, "running", self.ids, structured=True, summary=None)
+        host = settled(native, **self.ids, changedFiles=["NEVER_STORE"])
+        with self.assertRaises(ValueError):
+            self.submit("failed" if native == "cancelled" else "cancelled", host, self.route)
+        for invalid in (dict(host, childRunId="other"), dict(host, pendingApproval={}),
+                        {k: v for k, v in host.items() if k != "childRunId"}):
+            with self.assertRaises(ValueError):
+                self.submit(status, invalid, self.route)
+        self.assertEqual(len(active_slots(self.db, self.task)), 1)
+        result = self.submit(status, host, self.route)
+        self.assertEqual(result["host_status"], native)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("changed inputs", result["problems"])
+        self.assertNotIn("disposition", result)
+        self.assertNotIn("reviewer_v1", result)
+        self.assertNotIn("provider_failure_v1", result)
+        self.assertFalse(attempt_state(self.db.execute("SELECT * FROM agents").fetchone()).creditable)
+        self.assertFalse(active_slots(self.db, self.task))
+        self.assertEqual(len(change_blockers(self.db, self.task)), 1)
+        self.assertEqual(self.submit(status, host, self.route), result)
+        self.assertNotIn("NEVER_STORE", "\n".join(self.db.iterdump()))
+        self.discard(self.job)
+        self.assertFalse(change_blockers(self.db, self.task))
+
+    def test_live_cancelled_review_with_changes(self):
+        self.stopped_with_changes("cancelled", None)
+
+    def test_live_explicit_cancelled_review_with_changes(self):
+        self.stopped_with_changes("cancelled", "cancelled")
+
+    def test_live_interrupted_review_with_changes(self):
+        self.stopped_with_changes("interrupted", None)
+
+    def test_live_explicit_interrupted_review_with_changes(self):
+        self.stopped_with_changes("interrupted", "failed")
+
+    def setUp(self):
+        super().setUp()
+        self.run_task("from-plan", plan=task(1, "source"))
+        self.decision("plan")
+        self.begin("4")
+        # Use the supplied plan as the input to a real plan-review reservation.
+        self.db.execute("UPDATE steps SET name='3' WHERE status='in_progress'")
+        self.job = self.reserve("plan-review")
+        self.request = self.job["request_id"]
+        self.ids = dict(clientRequestId=self.request, taskId="task", childThreadId="child", childRunId="run")
+        route = self.job["launch"]["target"]
+        self.route = dict(route, executedModel=route["model"])
+        self.foreign = dict(route, executedModel="foreign")
+
+    def submit(self, status, host, observed):
+        raw = dict(host=host, observed=observed, summary="stopped", metrics={"inputTokens": 12})
+        with patch("sys.stdin", StringIO(json.dumps(raw))):
+            return self.invoke(receipts.submit, request_id=self.request, status=status)
+
+    def test_interrupted_foreign_execution_discard_is_replayable_without_credit(self):
+        self.report(self.job, "running", self.ids, structured=True, summary=None)
+        host = settled("interrupted", **self.ids)
+        result = self.submit("failed", host, self.foreign)
+        self.assertEqual(result["host_status"], "interrupted")
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["problems"], ["route mismatch"])
+        self.assertNotIn("reviewer_v1", result)
+        self.assertNotIn("provider_failure_v1", result)
+        self.assertFalse(dispatch.outstanding(self.db, self.task))
+        details = json.loads(self.db.execute("SELECT details FROM agents").fetchone()[0])
+        self.assertEqual(details["disposition"], result["disposition"])
+        self.assertTrue(details["metrics"]["conflict"])
+        self.assertEqual(self.submit("failed", host, self.foreign), result)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM usage").fetchone()[0], 1)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM events WHERE kind='agent_result'").fetchone()[0], 2)
+        with self.assertRaises(ValueError):
+            self.submit("failed", host, self.route)
+        with self.assertRaises(ValueError):
+            self.discard(self.job)
+
+    def test_matching_cancelled_review_closes_without_success(self):
+        host = settled("cancelled", **self.ids)
+        result = self.submit("cancelled", host, self.route)
+        self.assertEqual(result["status"], "cancelled")
+        self.assertEqual(result["problems"], [])
+        self.assertNotIn("reviewer_v1", result)
+        self.assertFalse(dispatch.outstanding(self.db, self.task))
+        self.assertEqual(self.submit("cancelled", host, self.route), result)
+
+    def test_native_cancellation_preserves_status_despite_execution_drift(self):
+        raw = settled("cancelled", **self.ids, **self.foreign, output="NEVER_STORE")
+        with patch("sys.stdin", StringIO(json.dumps(raw))):
+            result = self.invoke(receipts.submit, request_id=self.request, status="cancelled")
+        self.assertEqual(result["status"], "cancelled")
+        self.assertEqual(result["problems"], ["route mismatch"])
+        self.assertFalse(dispatch.outstanding(self.db, self.task))
+        self.assertNotIn("NEVER_STORE", "\n".join(self.db.iterdump()))
+
+    def test_only_confirmed_review_stop_can_discard_foreign_execution(self):
+        self.report(self.job, "running", self.ids)
+        host = settled("cancelled", **self.ids)
+        for key in self.ids:
+            for modified in (dict(host, **{key: "wrong"}), {k: v for k, v in host.items() if k != key}):
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    self.submit("cancelled", modified, self.foreign)
+        for extra in (dict(hasPendingChildRuns=True), dict(pendingApproval={}), dict(workState="working"),
+                      dict(latestTerminalStatus="completed"), dict(changedFiles=["source"])):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                self.submit("cancelled", dict(host, **extra), self.foreign)
+        for status, native in (("completed", "completed"), ("partial", "completed"), ("failed", "failed")):
+            with self.subTest(status=status), self.assertRaises(ValueError):
+                self.submit(status, settled(native, **self.ids), self.foreign)
+        with self.assertRaises(ValueError):
+            self.submit("cancelled", host, dict(self.foreign, model="other"))
+        self.assertEqual(dispatch.outstanding(self.db, self.task)[0]["status"], "running")
+        self.assertFalse(self.db.execute("SELECT 1 FROM usage").fetchone())
+
+    def test_changed_inputs_still_require_manual_disposition(self):
+        self.file.write_text("changed")
+        host = settled("cancelled", **self.ids)
+        result = self.submit("cancelled", host, self.foreign)
+        self.assertIn("changed inputs", result["problems"])
+        self.assertEqual(dispatch.outstanding(self.db, self.task)[0]["status"], "failed")
+        self.discard(self.job)
+        with self.assertRaises(ValueError):
+            self.submit("cancelled", host, self.foreign)
 
 
 class ReceiptTests(PipelineFixture):
+    def test_missing_execution_evidence_rejects_work_but_keeps_reported_spend(self):
+        raw = dict(host=self.host, summary="done", metrics={"inputTokens": 8})
+        event = self.submit(raw, status=None)
+        self.assertEqual(event["status"], "failed")
+        self.assertIn("missing execution evidence", event["rejection_v1"])
+        self.assertNotIn("provider_failure_v1", event)
+        self.assertFalse(active_slots(self.db, self.task))
+        self.assertEqual(tuple(self.db.execute("SELECT input_tokens,output_tokens,duration_s FROM usage").fetchone()),
+                         (8, None, None))
+
+    def test_native_confirmation_requires_exact_matching_identities_even_after_launch(self):
+        self.submit(dict(self.ids, status="running"), "running")
+        for key in ("clientRequestId", "taskId", "childThreadId", "childRunId"):
+            for host in (dict(self.host, **{key: "foreign"}), {k: v for k, v in self.host.items() if k != key}):
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    self.submit(host, status=None)
+                self.assertEqual(len(active_slots(self.db, self.task)), 1)
+        event = self.submit(self.host, status=None)
+        self.assertEqual(event["status"], "failed")
+        self.assertIn("missing result", event["problems"])
+        self.assertFalse(active_slots(self.db, self.task))
+        self.assertEqual(len(change_blockers(self.db, self.task)), 1)
+        self.assertEqual(self.submit(self.host, status=None), event)
+        self.assertEqual(self.db.execute("SELECT attempt FROM work_items").fetchone()[0], 1)
+
+    def test_invalid_result_data_cannot_enable_provider_fallback(self):
+        host = settled("failed", **self.ids, failureKind="provider", latestTerminalStatus="failed", changedFiles=[])
+        raw = dict(host=host, observed=dict(self.route, executedModel="foreign"),
+                   metrics={"inputTokens": -1, "unexpected": "NEVER_STORE"})
+        event = self.submit(raw, status=None)
+        self.assertEqual(event["status"], "failed")
+        self.assertNotIn("provider_failure_v1", event)
+        self.assertIn("invalid measurements", event["problems"])
+        self.assertNotIn("NEVER_STORE", "\n".join(self.db.iterdump()))
+        self.assertFalse(active_slots(self.db, self.task))
+
     def setUp(self):
         super().setUp()
         self.first = self.run_task(thread_id="parent", environment_id="local")

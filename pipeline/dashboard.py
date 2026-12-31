@@ -85,14 +85,30 @@ def _operations(task):
     limits = op["limits"]
     usage = task["summary"]["usage"]
     parts = [_cards([("Next action", task["next_action"]), ("Current owner", task["owner"]),
-                     ("Generation", task["generation"]), ("Active agents", op["active_agents"]),
+                     ("Generation", task["generation"]), ("Open reservations", op["native"]["open_reservations"]),
                      ("Pending", op["dispatch_pending"]), ("Retries", op["retries"]),
                      ("Reviewed findings", op["reviewed_findings"]), ("First edit (s)", op["first_edit_s"]),
                      ("First green (s)", op["first_green_s"]), ("Review overhead", op["review_overhead"]),
                      ("Rework ratio", op["rework_ratio"]), ("Parent share", op["parent_share"]),
-                     ("Agent utilization", op["utilization"]),
-                     ("Timed attempts", f'{op["covered_attempts"]} / {op["attempts"]}'),
+                     ("Agent utilization (reservation)", op["utilization"]),
+                     ("Timed attempts (native)", f'{op["native"]["measured"]} / {op["native"]["expected"]}'),
                      ("Measured usage", f'{usage["measured"]} / {usage["expected"]}')]),
+             "<h3>Native execution</h3>",
+             _table(["Role", "Open slots", "Running receipts", "Timed", "Active (s)", "Peak",
+                     "Overlap (s)", "Permission wait (s)", "Known tokens", "Usage coverage"],
+                    [[_text(name), _text(r["open_reservations"]), _text(r["running"]),
+                      f'{r["measured"]} / {r["expected"]}', _text(r["active_s"]), _text(r["peak"]),
+                      _text(r["overlap_s"]), _text(r["permission_wait_s"]), _text(r["usage"]["known"]),
+                      f'{r["usage"]["measured"]} / {r["usage"]["expected"]}']
+                     for name, r in (("Writers", op["writers"]), ("Reviewers", op["reviewers"]),
+                                     ("All agents", op["native"]))]),
+             "<h3>Execution groups</h3>",
+             _table(["Group", "Mode", "Reason", "Attribution", "State", "Writer peak", "Overlap (s)"],
+                    [[_text(g[k]) for k in ("group_id", "mode", "reason", "attribution", "state")]
+                     + [_text(g["writers"][k]) for k in ("peak", "overlap_s")] for g in op["groups"]]),
+             _table(["Local phase", "Seconds", "Timed"],
+                    [[_text(name), _text(r["seconds"]), f'{r["measured"]} / {r["expected"]}']
+                     for name, r in op["phases"].items()]),
              "<h3>Leases</h3>", _table(["Resource", "Owner", "Generation", "Expiry (Unix s)"],
                 [[_text(r[k]) for k in ("resource", "owner", "generation", "expires_at")] for r in op["leases"]]),
              "<h3>Dispatch budget</h3>", _cards([("Attempts", op["attempts"]),

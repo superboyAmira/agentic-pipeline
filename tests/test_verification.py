@@ -2,9 +2,9 @@ import json
 from unittest.mock import patch
 
 from pipeline import checks, cli, dispatch, lifecycle as life, recovery, settings, verification, workspace
-from pipeline.artifacts import read_artifact
+from pipeline.artifacts import read_artifact, read_task_artifact
 from tests.test_dispatch import PipelineFixture
-from tests.test_t3 import task
+from tests.test_t3 import capabilities, task
 
 
 class VerificationTests(PipelineFixture):
@@ -380,6 +380,109 @@ class VerificationTests(PipelineFixture):
         self.invoke(verification.accept, item_id=job["item_id"], reason="checked")
 
 
+class ProtectedVerificationTests(PipelineFixture):
+    def setUp(self):
+        super().setUp()
+        self.suite = self.root / "test_report.py"
+        self.data = self.root / "input.txt"
+        self.suite.write_text("import unittest\nfrom pathlib import Path\nclass T(unittest.TestCase):\n"
+                              " def test_content(self): self.assertEqual(Path('input.txt').read_text(), '1')\n")
+        self.data.write_text("1")
+        self.git("add", "test_report.py", "input.txt")
+        self.git("commit", "-qm", "Reference data")
+        self.step = dict(name="report", cmd="python3 -B -m unittest -v test_report",
+                         inventory=dict(tests=["test_report.T.test_content"]),
+                         protected_inputs=["test_report.py", "input.txt"])
+        self.requirement = dict(obligations=[dict(id="content", step="report",
+                                                  tests=["test_report.T.test_content"])])
+
+    def test_protected_fixture_cannot_be_a_writer_scope(self):
+        self.db.execute("INSERT INTO config(scope,key,value) VALUES('global','verify',?)",
+                        (json.dumps(dict(steps=[self.step])),))
+        self.run_task("from-plan", plan=task(1, "input.txt") + task(2, "source"),
+                      execution=dict(collective_acceptance=True), acceptance=self.requirement)
+        self.decision("plan")
+        self.begin("4")
+        with self.assertRaisesRegex(ValueError, "protected"):
+            dispatch.preview_group(self.registry, self.task, capabilities=capabilities(), host_workspace=self.root)
+        with self.assertRaisesRegex(ValueError, "protected"):
+            self.reserve(item=dispatch.ready(self.registry, self.task)[0]["item_id"])
+        self.assertFalse(self.db.execute("SELECT 1 FROM agents").fetchone())
+
+    def test_settlement_rechecks_protected_inputs_and_preserves_failed_writer(self):
+        self.db.execute("INSERT INTO config(scope,key,value) VALUES('global','verify',?)",
+                        (json.dumps(dict(steps=[self.step])),))
+        self.run_task(acceptance=self.requirement)
+        self.begin("4")
+        job = self.reserve()
+        self.data.write_text("2")
+        self.assertIn("changed inputs", self.report(job)["problems"])
+        self.assertEqual(self.data.read_text(), "2")
+        self.assertEqual(self.db.execute("SELECT status FROM work_items").fetchone()[0], "blocked")
+
+    def test_repository_check_bound_to_critical_obligation_and_fresh_evidence(self):
+        self.rules.write_text(json.dumps(dict(steps=[self.step])))
+        self.git("commit", "-qam", "Protected check")
+        self.run_task(acceptance=self.requirement)
+        row = life.state(self.db, self.task)
+        self.assertEqual(settings.protected_paths(self.registry, row),
+                         {".llm/verify.json", "test_report.py", "input.txt"})
+        result = self.invoke(verification.verify)
+        self.assertTrue(result["green"], result)
+        criteria = result["acceptance"]["criteria"]
+        self.assertEqual([(r["id"], r["critical"], r["status"]) for r in criteria],
+                         [("content", True, "verified"), ("check/report", True, "verified")])
+        proof = verification.snapshot(self.registry, self.task)
+        verification.require_green(self.registry, proof, gate=True)
+        config = settings.checked_config(self.registry, row)
+        result["steps"][0].pop("protected_digest")
+        self.assertEqual(verification._verdict(result, "full", config), "fail")
+        self.data.write_text("2")
+        with self.assertRaisesRegex(ValueError, "mandatory repository"):
+            verification.require_green(self.registry, proof, gate=True)
+        self.data.write_text("1")
+        self.rules.write_text(json.dumps(dict(steps=[dict(self.step, protected_inputs=["test_report.py"])])))
+        with self.assertRaisesRegex(ValueError, "mandatory repository"):
+            self.invoke(verification.verify)
+
+    def test_project_inputs_pinned_before_first_run_and_checked_at_gate(self):
+        self.db.execute("INSERT INTO config(scope,key,value) VALUES('global','verify',?)",
+                        (json.dumps(dict(steps=[self.step])),))
+        self.run_task(acceptance=self.requirement)
+        for path in (self.suite, self.data):
+            original = path.read_bytes()
+            path.write_bytes(b"0" * len(original))
+            with self.assertRaisesRegex(ValueError, "mandatory verification script"):
+                self.invoke(verification.verify)
+            path.write_bytes(original)
+        self.assertFalse(self.db.execute("SELECT 1 FROM verifications").fetchone())
+        self.assertTrue(self.invoke(verification.verify)["green"])
+        proof = verification.snapshot(self.registry, self.task)
+        self.data.unlink()
+        self.data.symlink_to("source")
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            verification.require_green(self.registry, proof, gate=True)
+
+    def test_bootstrap_content_and_inventory_cannot_be_replaced_after_submission(self):
+        self.run_task()
+        self.rules.write_text(json.dumps(dict(steps=[dict(name="test", cmd="git diff --check"), self.step])))
+        self.assertTrue(self.invoke(verification.verify)["green"])
+        self.suite.write_text("import unittest\nclass T(unittest.TestCase):\n def test_content(self): pass\n")
+        with self.assertRaisesRegex(ValueError, "mandatory inventory changed"):
+            self.invoke(verification.verify)
+
+    def test_protected_input_list_requires_named_mandatory_check_and_literal_files(self):
+        for names in ([], "input.txt", ["input.txt"] * 2, ["../input.txt"], ["/tmp/input.txt"],
+                      ["no-such-file"], [".git/config"], ["."], ["*.txt"], [None]):
+            with self.subTest(names=names), self.assertRaises(ValueError):
+                self.run_task(restrictions=dict(steps=[dict(self.step, protected_inputs=names)]))
+        for step in (dict(self.step, optional=True), dict(self.step, inventory={}),
+                     {k: v for k, v in self.step.items() if k != "inventory"}):
+            with self.assertRaises(ValueError):
+                self.run_task(restrictions=dict(steps=[step]))
+        self.assertFalse(self.db.execute("SELECT 1 FROM tasks").fetchone())
+
+
 class RepositoryRequirementsTests(PipelineFixture):
     def test_make_and_direct_verification_scripts_are_pinned(self):
         self.configure("make test && sh -c 'bash verify.sh'")
@@ -571,6 +674,12 @@ class ReviewIndexTests(PipelineFixture):
         index = json.loads(read_artifact(self.registry, result["artifact_id"]))
         self.assertIn("patch", index["comparison"]["patch"])
         self.assertEqual(index["since_previous"], ["source"])
+        with self.assertRaisesRegex(ValueError, "missing or mismatched task artifact"):
+            read_task_artifact(self.registry, self.task, result["artifact_id"], kind="index", name="other.json")
+        self.db.execute("UPDATE artifacts SET kind='text' WHERE id=?", (result["artifact_id"],))
+        with self.assertRaisesRegex(ValueError, "missing or mismatched index artifact"):
+            self.invoke(verification.review_index)
+        self.db.execute("UPDATE artifacts SET kind='index' WHERE id=?", (result["artifact_id"],))
         self.file.write_text("changed")
         with self.assertRaises(ValueError):
             self.invoke(verification.review_index)
@@ -579,9 +688,10 @@ class ReviewIndexTests(PipelineFixture):
         self.run_task("from-plan", plan=task(1, "source")+task(2, "second", "1"))
         self.decision("plan")
         self.begin("4")
-        job = self.reserve()
-        self.report(job)
+        job, = self.launch_group()
+        self.assertEqual(self.finish_writer(job)["status"], "completed")
         self.assertEqual([i["number"] for i in dispatch.ready(self.registry, self.task)], [1])
-        self.invoke(verification.verify)
+        self.assertTrue(self.invoke(verification.verify)["green"])
+        self.assertEqual([i["number"] for i in dispatch.ready(self.registry, self.task)], [1])
         self.invoke(verification.accept, item_id=job["item_id"], reason="verified")
         self.assertEqual([i["number"] for i in dispatch.ready(self.registry, self.task)], [2])

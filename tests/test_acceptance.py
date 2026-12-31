@@ -1,11 +1,239 @@
 """Creation pins, check evidence and real workflow gates on private fixtures."""
+import hashlib
 import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
 from pipeline import acceptance, cli, lifecycle as life, settings, verification, workflow
 from pipeline.registry import Registry
+from tests import appercept_content as content
 from tests.test_dispatch import PipelineFixture
+
+
+class ReportContentTests(unittest.TestCase):
+    def setUp(self):
+        release = dict(release_id="demo", sources=[dict(id="s2"), dict(id="s1")], practices=[
+            dict(practice_id="p2", category="a", approved_for_scoring=False, scoring_enabled=False,
+                 regression_only=True),
+            dict(practice_id="p1", category="a", approved_for_scoring=True, scoring_enabled=True,
+                 regression_only=False)], rules=[
+            dict(rule_id="r3", category="a", practice_id="p2", source_refs=["s1"]),
+            dict(rule_id="r2", category="a", practice_id="p1", source_refs=["s1", "s1"]),
+            dict(rule_id="r1", category="a", practice_id="p1", source_refs=["s1"])])
+        raw = (json.dumps(release, indent=2) + "\n").encode()
+        self.release = release
+        self.policies = dict(categories=[dict(category="b"), dict(category="a")])
+        self.expected = content.reference(raw, self.policies)
+        self.clean = dict(
+            release_id="demo", release_sha256=hashlib.sha256(raw).hexdigest(),
+            totals=dict(practices=2, active_practices=1, rules=3, active_rules=2, sources=2, active_sources=1),
+            practices=[dict(practice_id="p1", category="a", eligible=True, reasons=[], rule_ids=["r1", "r2"]),
+                       dict(practice_id="p2", category="a", eligible=False, rule_ids=["r3"],
+                            reasons=["unapproved", "disabled", "regression_only"])],
+            categories=[dict(category="a", practices=2, active_practices=1, rules=3, active_rules=2),
+                        dict(category="b", practices=0, active_practices=0, rules=0, active_rules=0)],
+            sources=[dict(source_id="s1", rule_ids=["r1", "r2", "r3"], active_rule_ids=["r1", "r2"]),
+                     dict(source_id="s2", rule_ids=[], active_rule_ids=[])])
+        self.markdown = f"""# KB coverage
+
+Release ID: demo
+Release SHA-256: {self.clean["release_sha256"]}
+
+Inspection does not authorize scoring.
+
+- Practices: 2
+- Active practices: 1
+- Rules: 3
+- Active rules: 2
+- Sources: 2
+- Active sources: 1
+
+## Practices
+| Practice ID | Category | Eligible | Reasons | Rule IDs |
+| --- | --- | --- | --- | --- |
+| p1 | a | yes | - | r1, r2 |
+| p2 | a | no | unapproved, disabled, regression_only | r3 |
+
+## Categories
+| Category | Practices | Active practices | Rules | Active rules |
+| --- | ---: | ---: | ---: | ---: |
+| a | 2 | 1 | 3 | 2 |
+| b | 0 | 0 | 0 | 0 |
+
+## Sources
+| Source ID | Rule IDs | Active rule IDs |
+| --- | --- | --- |
+| s1 | r1, r2, r3 | r1, r2 |
+| s2 | - | - |
+"""
+
+    def test_omitted_regression_flag_and_distinct_active_sources(self):
+        for practice in self.release["practices"]:
+            del practice["regression_only"]
+        raw = json.dumps(self.release).encode()
+        self.clean["release_sha256"] = hashlib.sha256(raw).hexdigest()
+        self.clean["practices"][1]["reasons"] = ["unapproved", "disabled"]
+        report = content.reference(raw, self.policies)
+        self.assertEqual(report, self.clean)
+        self.assertEqual(report["sources"][0]["active_rule_ids"], ["r1", "r2"])
+        self.assertEqual(report["totals"]["active_sources"], 1)
+
+    def test_no_eligible_practices_keeps_all_sources_and_has_no_effective_mutation(self):
+        self.release["practices"][1]["regression_only"] = True
+        raw = json.dumps(self.release).encode()
+        self.clean["release_sha256"] = hashlib.sha256(raw).hexdigest()
+        self.clean["totals"].update(active_practices=0, active_rules=0, active_sources=0)
+        self.clean["practices"][0].update(eligible=False, reasons=["regression_only"])
+        self.clean["categories"][0].update(active_practices=0, active_rules=0)
+        self.clean["sources"][0]["active_rule_ids"] = []
+        report = content.reference(raw, self.policies)
+        clean = content.check_json(report, json.dumps(self.clean))
+        with self.assertRaisesRegex(ValueError, "ineffective"):
+            content.check_mutations(report, clean)
+
+    def test_cli_controls_and_four_independent_content_failures(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "report.py").write_text(
+                "from pathlib import Path\nimport sys\nprint(Path('data.' + sys.argv[1]).read_text())\n")
+            (root / "data.json").write_text(json.dumps(self.clean))
+            (root / "data.md").write_text(self.markdown)
+            cmd = [sys.executable, "report.py"]
+            clean = content.check_cli(self.expected, cmd + ["json"], cmd + ["md"], cwd=root)
+            with self.assertRaises(subprocess.CalledProcessError):
+                content.check_cli(self.expected, cmd + ["missing"], cmd + ["md"], cwd=root)
+        self.assertEqual(content.check_mutations(self.expected, clean), [
+            ("JSON", "categories", "a", "active_rules"), ("JSON", "sources", "s1", "active_rule_ids"),
+            ("JSON", "practices", "p1", "eligible"), ("JSON", "practices", "p1", "rule_ids")])
+        for location, payload in content.mutations(clean):
+            with self.subTest(location=location):
+                changed = json.loads(payload)
+                self.assertNotEqual(clean, changed)
+                self.assertEqual(clean["totals"], changed["totals"])
+                self.assertEqual(changed["practices"][1], clean["practices"][1])
+        self.assertEqual(clean, self.clean)
+        clean["categories"][0]["active_rules"] = 0
+        with self.assertRaisesRegex(ValueError, "ineffective"):
+            list(content.mutations(clean))
+
+    def test_wrong_failure_or_timeout_does_not_count_as_detection(self):
+        errors = (content.ContentError("JSON", "report", "all", "totals", "wrong failure"),
+                  subprocess.TimeoutExpired("report", 1), unittest.SkipTest("not run"))
+        for error in errors:
+            with patch.object(content, "check_json", side_effect=[self.clean, error]):
+                with self.assertRaises(type(error)):
+                    content.check_mutations(self.expected, self.clean)
+        with patch.object(content, "check_json", return_value=self.clean):
+            with self.assertRaisesRegex(AssertionError, "undetected"):
+                content.check_mutations(self.expected, self.clean)
+
+    def test_json_shape_types_order_and_safe_diagnostics(self):
+        encoded = json.dumps(self.clean)
+        for edit in (lambda d: d.pop("release_id"), lambda d: d.update(extra=True),
+                     lambda d: d["totals"].update(active_practices=True),
+                     lambda d: d["totals"].update(categories=2),
+                     lambda d: d["totals"].pop("active_sources"),
+                     lambda d: d["totals"].update(active_sources=2),
+                     lambda d: d["practices"][0].update(eligible=1),
+                     lambda d: d["practices"][0].update(category="arbitrary private data"),
+                     lambda d: d["categories"].pop(), lambda d: d["sources"].reverse(),
+                     lambda d: d["categories"].append(d["categories"][0]),
+                     lambda d: d["sources"][0].update(source_id=""),
+                     lambda d: d["practices"].append({}), lambda d: d["practices"].clear(),
+                     lambda d: d["sources"][0]["rule_ids"].reverse(),
+                     lambda d: d["practices"][0]["rule_ids"].append("r1")):
+            data = json.loads(encoded)
+            edit(data)
+            with self.assertRaises(content.ContentError) as error:
+                content.check_json(self.expected, json.dumps(data))
+            self.assertNotIn("arbitrary private data", str(error.exception))
+        with self.assertRaisesRegex(content.ContentError, "duplicate"):
+            content.check_json(self.expected, '{"totals": {},' + encoded[1:])
+
+    def test_markdown_release_and_totals_must_match_once_each(self):
+        content.check_markdown(self.expected, self.markdown)
+        with self.assertRaisesRegex(content.ContentError, "unexpected total"):
+            content.check_markdown(self.expected, self.markdown.replace(
+                "## Practices", "- Categories: 2\n\n## Practices"))
+        for field, line in (
+                ("release_id", "Release ID: demo"),
+                ("release_sha256", f'Release SHA-256: {self.clean["release_sha256"]}'),
+                ("practices", "- Practices: 2"), ("active_practices", "- Active practices: 1"),
+                ("rules", "- Rules: 3"), ("active_rules", "- Active rules: 2"),
+                ("sources", "- Sources: 2"), ("active_sources", "- Active sources: 1")):
+            wrong = line[:-1] + ("0" if line[-1] != "0" else "1")
+            for replacement in ("", wrong, line + "\n" + line):
+                with self.subTest(field=field, replacement=replacement):
+                    changed = self.markdown.replace(line, replacement, 1)
+                    self.assertNotEqual(changed, self.markdown)
+                    with self.assertRaises(content.ContentError) as error:
+                        content.check_markdown(self.expected, changed)
+                    self.assertEqual(error.exception.location, ("Markdown", "report", "all", field))
+
+    def test_markdown_code_blocks_cannot_supply_report_content(self):
+        for block in (self.markdown.rstrip(), "Release ID: demo", "- Practices: 2", "## Sources",
+                      self.markdown.split("## Categories\n")[1].split("\n\n")[0], "| s2 | - | - |"):
+            for prefix in ("    ", "\t", "  \t", "```markdown", "   ~~~~ text"):
+                if prefix.isspace():
+                    hidden = "\n".join(prefix + line for line in block.splitlines())
+                else:
+                    hidden = f"{prefix}\n{block}\n{prefix.strip()[0] * 4}"
+                with self.subTest(block=block[:20], prefix=prefix), self.assertRaises(content.ContentError):
+                    content.check_markdown(self.expected, self.markdown.replace(block, hidden, 1))
+
+    def test_markdown_ignores_unrelated_code_and_allows_shallow_indentation(self):
+        example = "   ````md\n```\n~~~\n## Sources\nRelease ID: example\n  `````  \n\n    | example |\n\n"
+        report = "\n".join("   " + line for line in self.markdown.splitlines())
+        content.check_markdown(self.expected, example + report)
+
+    def test_markdown_html_blocks_cannot_supply_report_content(self):
+        categories = self.markdown.split("## Categories\n")[1].split("\n\n")[0]
+        for block in (self.markdown.rstrip(), "Release ID: demo", "- Practices: 2",
+                      "## Sources", categories, "| s2 | - | - |"):
+            for start, end in (("<!--", "-->"), ("<pre>", "</pre>"), ("<script>", "</script>"),
+                               ("   <StYle media='print'>", "</STYLE>"), ("<textarea>", "</textarea>")):
+                hidden = f"{start}\n{block}\n{end}"
+                with self.subTest(block=block[:20], start=start), self.assertRaises(content.ContentError):
+                    content.check_markdown(self.expected, self.markdown.replace(block, hidden, 1))
+
+    def test_markdown_partial_and_unclosed_html_cannot_hide_sources(self):
+        for start in ("<!-- unfinished", "Notes <!--", "<!-- note --> <!--", "<pre class='sample'>"):
+            with self.subTest(start=start), self.assertRaises(content.ContentError):
+                content.check_markdown(self.expected, self.markdown.replace("## Sources", start + "\n## Sources"))
+
+    def test_markdown_ignores_unrelated_html_and_keeps_fences_independent(self):
+        example = ("<!-- sample -->\n<!--\nRelease ID: example\n<pre>\n-->\n"
+                   "<PRE class='example'>\n```\n## Sources\n</pre>\n```html\n<!--\n```\n")
+        content.check_markdown(self.expected, example + self.markdown)
+
+    def test_markdown_tables_must_be_contiguous_between_headings(self):
+        lines = self.markdown.splitlines()
+        for table in content.KEYS:
+            header = lines.index("## " + table.capitalize()) + 1
+            end = header + 2 + len(self.expected[table])
+            with self.subTest(table=table):
+                spaced = lines[:header] + [""] + lines[header:end] + [""] + lines[end:]
+                content.check_markdown(self.expected, "\n".join(spaced))
+            for pos in range(header + 1, end):
+                for gap in ("", "   ", "Inspection notes."):
+                    with self.subTest(table=table, pos=pos, gap=gap), self.assertRaises(content.ContentError):
+                        content.check_markdown(self.expected, "\n".join(lines[:pos] + [gap] + lines[pos:]))
+
+    def test_markdown_cells_are_checked_in_their_own_rows(self):
+        for original, changed, field in (
+                ("| 3 | 2 |", "| 3 | 0 |", "active_rules"), ("| yes |", "| no |", "eligible"),
+                ("| r1, r2 |", "| r2, r1 |", "rule_ids"), ("r3 | r1, r2 |", "r3 | - |", "active_rule_ids"),
+                ("| s2 |", "| s1 |", "source_id"), ("| p1 |", "|  |", "practice_id"),
+                ("| b | 0", "| b | false", "practices"), ("| a | 2", "| a | 2 | 2", "columns"),
+                ("## Practices", "## Categories", "heading"), ("## Sources", "## Missing", "source_id")):
+            with self.subTest(field=field), self.assertRaises(content.ContentError) as error:
+                content.check_markdown(self.expected, self.markdown.replace(original, changed, 1))
+            self.assertEqual(error.exception.location[0], "Markdown")
+            self.assertEqual(error.exception.location[3], field)
 
 
 class CriteriaTests(unittest.TestCase):

@@ -1,8 +1,22 @@
 """Workflow adapters for the parent-owned CLI. No command contacts T3."""
+import argparse
 from pathlib import Path
 
-from . import dispatch, receipts, reviews, usage, verification, workflow
+from . import dispatch, integration, receipts, reviews, usage, verification, workflow
 from .task_commands import _call
+
+
+class _ReviewContext(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None or len(values.encode()) > 32768:
+            raise ValueError("expected one bounded --review-context array")
+        try:
+            ranges = receipts.parse(values)
+        except ValueError as exc:
+            raise ValueError("invalid --review-context JSON or duplicate field") from exc
+        if not isinstance(ranges, list) or not ranges:
+            raise ValueError("expected a nonempty --review-context array")
+        setattr(namespace, self.dest, ranges)
 
 
 def register(subparsers):
@@ -25,8 +39,29 @@ def register(subparsers):
     parser.add_argument("--step")
     parser.add_argument("--database", type=Path)
     command("batch", dispatch.ready, readonly=True)
+    inputs = ("capabilities", "host_workspace", "estimate", "retry_reason", "worktree")
+    preview = command("preview-group", dispatch.preview_group, *inputs, readonly=True)
+    reserve = command("reserve-group", dispatch.reserve_group, *inputs, "preview")
+    reserve.add_argument("--preview", required=True, type=lambda raw: receipts.read() if raw == "-"
+                         else receipts.parse(raw), help="Exact preview JSON or - for stdin")
+    for parser in (preview, reserve):
+        parser.add_argument("--capabilities", type=receipts.parse, required=True)
+        parser.add_argument("--host-workspace", type=Path, required=True)
+        parser.add_argument("--estimate", type=receipts.parse, help="Per-writer reservation JSON")
+        parser.add_argument("--retry-reason")
+        parser.add_argument("--worktree", type=receipts.parse, help="Native clean worktree probe JSON")
+    parser = command("begin-submission", dispatch.begin_submission, "group_id", "request_id")
+    parser.add_argument("--group-id", required=True)
+    parser.add_argument("--request-id", required=True)
+    command("integrate", integration.integrate, "group_id").add_argument("--group-id", required=True)
+    for name, handler in (("accept-group", verification.accept_group), ("reject-group", integration.reject_group)):
+        parser = command(name, handler, "group_id", "reason")
+        parser.add_argument("--group-id", required=True)
+        parser.add_argument("--reason", required=True)
     parser = command("dispatch", dispatch.reserve, "role", "capabilities", "host_workspace",
-                     "item_id", "files", "lens", "estimate", "retry_reason", "fallback_for")
+                     "item_id", "files", "lens", "estimate", "retry_reason", "fallback_for", "review_context")
+    parser.add_argument("--review-context", action=_ReviewContext, metavar="JSON",
+                        help='Parent-selected tracked excerpts, e.g. [{"path":"main.go","first":1,"last":20}]')
     parser.add_argument("--fallback-for", help="Disposed provider failure request ID")
     parser.add_argument("--estimate", type=receipts.parse,
                         help="JSON inputTokens, outputTokens and optional cachedInputTokens")
@@ -45,10 +80,11 @@ def register(subparsers):
     parser = command("repair", receipts.repair, "request_id", "reason")
     parser.add_argument("--request-id", required=True)
     parser.add_argument("--reason", required=True)
-    parser = command("receipt", receipts.submit, "request_id", "status", "summary", "adopt")
+    parser = command("receipt", receipts.submit, "request_id", "status", "summary", "adopt", "settle")
     parser.add_argument("--request-id", required=True)
     parser.add_argument("--status", choices=("running", "completed", "partial", "failed", "cancelled"),
-                        required=True)
+                        help="Use running for launch. Omit for native settlement or cancellation acknowledgement")
+    parser.add_argument("--settle", action="store_true", help="Settle partial output against native completion")
     parser.add_argument("--summary")
     parser.add_argument("--adopt", action="store_true")
 

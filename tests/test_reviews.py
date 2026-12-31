@@ -1,13 +1,866 @@
 """Versioned review evidence against disposable workspaces and synthetic T3 replies."""
+from copy import deepcopy
+import hashlib
+import io
 import json
 import os
 from unittest.mock import patch
 
-from pipeline import cli, dispatch, guidance, lifecycle as life, reviews, usage, verification, workflow
+from pipeline import cli, dispatch, guidance, lifecycle as life, receipts, review_packet, reviews, usage, verification, workflow
+from pipeline.artifacts import read_artifact
+from pipeline.registry import Registry, active_slots, attempt_state
 from tests.test_dispatch import PipelineFixture
+from tests.test_t3 import capabilities, settled, task
 
 
-class ReviewTests(PipelineFixture):
+class PacketFixture(PipelineFixture):
+    def start(self, text="patch\n", **options):
+        self.run_task("review-only", **options)
+        self.file.write_text(text)
+        self.assertTrue(self.invoke(verification.verify)["green"])
+        self.begin("5")
+        self.invoke(verification.review_index)
+
+    def native(self, job):
+        key = job["request_id"]
+        return dict(taskId=key + "-host", clientRequestId=key, childThreadId=key + "-child", childRunId=key + "-run")
+
+    def submit(self, job, *, metrics=None, host=None, summary=None, **reply):
+        target = job["launch"]["target"]
+        template = json.loads(job["launch"]["task"])["reply"]
+        template.update(summary="Reviewed the changed branch and its regression coverage.")
+        return self.invoke(dispatch.record, request_id=job["request_id"], structured=True,
+                           host=settled(**self.native(job), changedFiles=[], **(host or {})),
+                           observed=dict(target, executedModel=target["model"]), metrics=metrics,
+                           summary=summary if summary is not None else json.dumps({**template, **reply}))
+
+    def coverage(self):
+        return guidance.next_action(self.registry, self.task)["coverage"]["reviewed"]
+
+    def legacy_completion(self, job):
+        # Reproduce the old terminal event and its matching reviewer binding.
+        with patch.object(dispatch, "_assess_review", return_value=dict(complete=True, missing=[], legacy=True)):
+            event = self.report(job, summary="I could not complete the review")
+        self.assertEqual(event["status"], "completed")
+        self.assertTrue(event["reviewer_v1"]["coverage"]["legacy"])
+
+    def dependency(self, data=b"before\nhelper\nlast\n"):
+        path = self.root / "lib" / "helper.go"
+        path.parent.mkdir()
+        path.write_bytes(data)
+        self.git("add", "lib/helper.go")
+        self.git("commit", "-qm", "dependency")
+        return path
+
+    def expanded(self, *ranges, role="quality", retry_reason=None):
+        return self.invoke(dispatch.reserve, role=role, capabilities=capabilities(), retry_reason=retry_reason,
+                           review_context=list(ranges) or [dict(path="lib/helper.go", first=2, last=2)])
+
+
+class PacketTests(PacketFixture):
+    def test_backoff_counts_all_consecutive_verified_ranges(self):
+        self.dependency()
+        self.start(budgets={"max_retries": 4})
+        first, second, third = [dict(path="lib/helper.go", first=n, last=n) for n in (1, 2, 3)]
+        reason = "Include another line of the helper"
+        for excerpt in (first, second):
+            job = self.expanded(excerpt)
+            self.assertEqual(self.submit(job, missing=["context"])["status"], "partial")
+            self.discard(job)
+            if excerpt == first:
+                original = job
+        for same in (first, dict(first, last=2)):
+            with self.assertRaisesRegex(ValueError, "repeated blocker"):
+                self.expanded(same, retry_reason=reason)
+        self.db.execute("UPDATE agents SET details=json_set(details,'$.launch.task','{}') WHERE request_id=?",
+                        (original["request_id"],))
+        with self.assertRaisesRegex(ValueError, "repeated blocker"):
+            self.expanded(third, retry_reason=reason)
+        self.db.execute("UPDATE agents SET details=json_set(details,'$.launch.task',?) WHERE request_id=?",
+                        (original["launch"]["task"], original["request_id"]))
+        retry = self.expanded(third, retry_reason=reason)
+        self.assertEqual(retry["attempt"], 3)
+        self.assertEqual(self.submit(retry, missing=["context"])["status"], "partial")
+        self.discard(retry)
+        with self.assertRaisesRegex(ValueError, "repeated blocker"):
+            self.expanded(first, retry_reason=reason)
+
+    def test_repeated_partial_review_requires_new_verified_excerpts_and_reason(self):
+        self.dependency()
+        self.start()
+        ranges = [dict(path="lib/helper.go", first=n, last=n) for n in (1, 2, 3)]
+        for _ in range(2):
+            job = self.expanded(*ranges[:2])
+            self.assertEqual(self.submit(job, missing=["context"])["status"], "partial")
+            self.discard(job)
+        reason = "Include the final line of the helper"
+        for same in (ranges[:2], ranges[1::-1], [dict(ranges[0], last=2)]):
+            with self.subTest(ranges=same), self.assertRaisesRegex(ValueError, "repeated blocker"):
+                self.expanded(*same, retry_reason=reason)
+        with self.assertRaisesRegex(ValueError, "repeated blocker"):
+            self.expanded(*ranges)
+        with self.assertRaisesRegex(ValueError, "repeated blocker"):
+            self.invoke(dispatch.reserve, role="quality", capabilities=capabilities(), retry_reason=reason)
+        with self.assertRaisesRegex(ValueError, "incomplete review context"):
+            self.expanded(dict(ranges[-1], last=4), retry_reason=reason)
+        request = job["request_id"]
+        self.db.execute("UPDATE agents SET details=json_set(details,'$.launch.task','{}') WHERE request_id=?",
+                        (request,))
+        with self.assertRaisesRegex(ValueError, "repeated blocker"):
+            self.expanded(*ranges, retry_reason=reason)
+        self.db.execute("UPDATE agents SET details=json_set(details,'$.launch.task',?) WHERE request_id=?",
+                        (job["launch"]["task"], request))
+        retry = self.expanded(*ranges, retry_reason=reason)
+        self.assertEqual((retry["attempt"], retry["retry_reason"]), (3, reason))
+        self.assertEqual(self.submit(retry)["status"], "completed")
+
+    def test_repeated_partial_review_can_add_first_parent_selected_context(self):
+        self.dependency()
+        self.start()
+        for _ in range(2):
+            job = self.reserve("quality")
+            self.assertEqual(self.submit(job, missing=["context"])["status"], "partial")
+            self.discard(job)
+        retry = self.expanded(retry_reason="Add the missing helper")
+        self.assertEqual(self.submit(retry, missing=["context"])["status"], "partial")
+        self.discard(retry)
+        with self.assertRaisesRegex(ValueError, "retry budget"):
+            self.expanded(dict(path="lib/helper.go", first=1, last=3), retry_reason="Include all lines")
+
+    def test_excerpts_are_exact_required_and_bound_on_initial_and_amended_review(self):
+        self.dependency(b"omit me\r\nhelper\r\nskip me\r\nlast")
+        self.start("".join(f"line {n}\n" for n in range(6200)))
+        ranges = [dict(path="lib/helper.go", first=n, last=n) for n in (4, 2)]
+        job = self.expanded(*ranges)
+        body = json.loads(job["launch"]["task"])
+        self.assertEqual(body["sections"]["excerpts"], [dict(ranges[0], text="last"),
+                                                       dict(ranges[1], text="helper\r\n")])
+        self.assertNotIn("omit me", job["launch"]["task"])
+        self.assertIn("+line 6199", body["sections"]["diff"])
+        self.assertTrue(job["review_packet_v1"]["expanded"])
+        self.assertLess(review_packet.INITIAL_BYTES, len(job["launch"]["task"].encode()))
+        self.assertLessEqual(len(job["launch"]["task"].encode()), review_packet.MAX_BYTES)
+        reply = body.pop("reply")
+        self.assertEqual(reply["packet"], review_packet.layers_digest(body))
+        self.assertIn("excerpts", reply["covered"])
+        reply["covered"].remove("excerpts")
+        result = self.submit(job, covered=reply["covered"])
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["review_result_v1"]["missing"], ["excerpts"])
+        self.discard(job)
+        with self.assertRaisesRegex(ValueError, "parent-selected"):
+            self.reserve("quality")
+        retry = self.expanded(*ranges)
+        self.assertEqual(retry["attempt"], 2)
+        self.assertEqual(json.loads(retry["launch"]["task"])["requested"], ["excerpts"])
+        self.assertNotEqual(retry["review_packet_v1"]["digest"], reply["packet"])
+        self.assertEqual(self.submit(retry)["status"], "completed")
+        self.assertEqual(self.coverage(), ["quality"])
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            self.expanded(ranges[0])
+
+    def test_review_context_rejects_invalid_paths_ranges_and_hidden_or_untracked_files(self):
+        self.dependency()
+        self.run_task("review-only")
+        (self.root / "alias").symlink_to("lib")
+        (self.root / "link").symlink_to("lib/helper.go")
+        (self.root / "untracked").write_text("untracked\n")
+        self.file.write_text("edited\n")
+        self.invoke(verification.verify)
+        self.begin("5")
+        self.invoke(verification.review_index)
+        valid = dict(path="lib/helper.go", first=1, last=2)
+        invalid = [dict(valid, path=p) for p in (
+            ".git/config", ".GIT/config", ".llm/verify.json", ".hidden", "lib/.private", "secret.txt",
+            "api_key.txt", "../source", str(self.file), "lib//helper.go", "lib/./helper.go", "lib/*",
+            "alias/helper.go", "link", "untracked", "missing", "source", "lib", None)]
+        invalid.extend([None, {}, dict(valid, tools=[]), dict(valid, first=0), dict(valid, first=True),
+                        dict(valid, first="1"), dict(valid, last=1.0), dict(valid, last=4), dict(valid, first=3)])
+        for spec in invalid:
+            with self.subTest(spec=spec), self.assertRaises(ValueError):
+                self.expanded(spec)
+        with self.assertRaisesRegex(ValueError, "overlapping"):
+            self.expanded(valid, dict(valid, first=2))
+        with self.assertRaisesRegex(ValueError, "ranges"):
+            self.expanded(*([valid] * (review_packet.MAX_RANGES + 1)))
+        self.assertFalse(self.db.execute("SELECT 1 FROM agents").fetchone())
+
+    def test_sensitive_binary_and_large_sources_fail_before_reservation(self):
+        files = {"private.txt": b"-----BEGIN PRIVATE KEY-----\nNEVER_STORE\n-----END PRIVATE KEY-----",
+                 "config.txt": b"visible\npassword=NEVER_STORE\n", "binary": b"ok\n\x00\n",
+                 "config.yaml": b"client_key: &example |\n  NEVER_STORE\n",
+                 "invalid": b"ok\n\xff\n", "large": b"x" * (review_packet.MAX_SOURCE_BYTES + 1),
+                 "long": b"x" * review_packet.MAX_BYTES}
+        for name, data in files.items():
+            (self.root / name).write_bytes(data)
+        self.git("add", *files)
+        self.git("commit", "-qm", "fixtures")
+        self.start()
+        for name in files:
+            with self.subTest(name=name), self.assertRaises(ValueError) as error:
+                line = 2 if name in ("private.txt", "config.yaml") else 1
+                self.expanded(dict(path=name, first=line, last=line))
+            self.assertNotIn("NEVER_STORE", str(error.exception))
+        self.assertFalse(self.db.execute("SELECT 1 FROM agents").fetchone())
+
+    def test_snapshot_and_directory_swap_during_context_capture(self):
+        path = self.dependency()
+        self.start()
+        original = review_packet._source
+        saved = self.root / "saved"
+        outside = self.home / "outside"
+        outside.mkdir()
+        (outside / path.name).write_bytes(path.read_bytes())
+
+        def swap(*args):
+            path.parent.rename(saved)
+            path.parent.symlink_to(outside)
+            try:
+                return original(*args)
+            finally:
+                path.parent.unlink()
+                saved.rename(path.parent)
+
+        def drift(*args):
+            result = original(*args)
+            path.write_text("changed\n")
+            return result
+
+        with patch.object(review_packet, "_source", swap), self.assertRaisesRegex(ValueError, "unavailable"):
+            self.expanded()
+        with patch.object(review_packet, "_source", drift), self.assertRaisesRegex(ValueError, "inputs changed"):
+            self.expanded()
+        with self.assertRaisesRegex(ValueError, "verification"):
+            self.expanded()
+        self.assertFalse(self.db.execute("SELECT 1 FROM agents").fetchone())
+
+    def test_inventory_counts_exclude_output_case_names_and_packages(self):
+        self.configure("python3 -B -m unittest -v test_example")
+        (self.root / "test_example.py").write_text(
+            "import unittest\nclass Example(unittest.TestCase):\n"
+            "    def test_private_case(self):\n        print('/private/NEVER_STORE')\n")
+        self.git("add", ".llm/verify.json", "test_example.py")
+        self.git("commit", "-qm", "inventory")
+        self.start()
+        task_text = self.reserve("testing")["launch"]["task"]
+        evidence = json.loads(task_text)["sections"]["checks"]["steps"][0]["inventory"]
+        self.assertEqual((evidence["runner"], evidence["passed"], evidence["executed"]), ("unittest", 1, 1))
+        self.assertNotIn("NEVER_STORE", task_text)
+        self.assertNotIn("test_private_case", task_text)
+
+    def test_context_requires_current_tracked_content_even_with_fresh_verification(self):
+        path = self.dependency()
+        self.run_task("review-only")
+        path.write_text("edited\nhelper\n")
+        self.git("add", "lib/helper.go")
+        path.write_text("before\nhelper\nlast\n")
+        self.invoke(verification.verify)
+        self.begin("5")
+        self.invoke(verification.review_index)
+        with self.assertRaisesRegex(ValueError, "changed or untrusted"):
+            self.expanded()
+
+    def test_context_rejects_gaps_and_never_truncates_changed_material(self):
+        self.dependency()
+        self.start("".join(f"line {n}\n" for n in range(12000)))
+        with self.assertRaisesRegex(ValueError, "oversized"):
+            self.expanded()
+        self.assertFalse(self.db.execute("SELECT 1 FROM agents").fetchone())
+
+    def test_context_does_not_grant_access_to_non_review_roles(self):
+        self.run_task("quick")
+        self.begin("4")
+        item = dispatch.ready(self.registry, self.task)[0]["item_id"]
+        with self.assertRaisesRegex(ValueError, "packet review"):
+            self.invoke(dispatch.reserve, role="implementer", capabilities=capabilities(), item_id=item,
+                        files=["source"], review_context=[dict(path="source", first=1, last=1)])
+        self.assertFalse(self.db.execute("SELECT 1 FROM agents").fetchone())
+
+    def test_explicit_context_cannot_use_legacy_attestation_even_with_correct_json(self):
+        self.dependency()
+        self.start()
+        job = self.expanded()
+        reply = dict(json.loads(job["launch"]["task"])["reply"], summary="Checked the helper.")
+        result = self.report(job, summary=json.dumps(reply))
+        self.assertEqual(result["status"], "partial")
+        self.assertNotIn("reviewer_v1", result)
+        self.discard(job)
+        self.assertEqual(self.coverage(), [])
+
+    def start_plan_review(self):
+        plan = task(1, "source")
+        self.run_task("full", plan=plan, constraints=["Preserve stable output."],
+                      restrictions={"instructions": ["Keep the public signature."]})
+        self.begin("0")
+        self.invoke(verification.verify)
+        self.end("0")
+        for step in ("1", "2"):
+            self.begin(step)
+            self.end(step)
+        self.begin("3")
+        return plan
+
+    def test_uncredited_plan_lens_can_be_replaced_on_same_plan(self):
+        self.start_plan_review()
+        self.legacy_completion(self.reserve("plan-review"))
+        hint = guidance.next_action(self.registry, self.task)
+        self.assertEqual(hint["next_action"], "dispatch")
+        self.assertEqual((hint["brief"]["lens"], hint["brief"]["attempt"]), ("completeness", 2))
+        retry = self.reserve("plan-review")
+        self.assertEqual((retry["lens"], retry["attempt"]), ("completeness", 2))
+        other = self.reserve("plan-review")
+        self.assertEqual((other["lens"], other["attempt"]), ("scope", 1))
+        with self.assertRaisesRegex(ValueError, "duplicate plan-review"):
+            self.reserve("plan-review")
+        self.submit(retry)
+        self.submit(other)
+        self.assertEqual(self.coverage(), ["plan-review/completeness", "plan-review/scope"])
+        with self.assertRaisesRegex(ValueError, "duplicate plan-review"):
+            self.reserve("plan-review")
+
+    def test_plan_constraints_and_independent_lens_acknowledgements(self):
+        plan = self.start_plan_review()
+        first = self.expanded(dict(path="source", first=1, last=1), role="plan-review")
+        second = self.reserve("plan-review")
+        packet = json.loads(first["launch"]["task"])
+        self.assertEqual(packet["lens"], "completeness")
+        self.assertEqual(packet["sections"]["plan"], plan)
+        self.assertIn("Preserve stable output.", first["launch"]["task"])
+        self.assertIn("Keep the public signature.", first["launch"]["task"])
+        self.assertEqual(self.submit(first)["status"], "completed")
+        wrong = self.submit(second, packet=packet["reply"]["packet"])
+        self.assertEqual(wrong["status"], "partial")
+        self.assertNotIn("reviewer_v1", wrong)
+        self.discard(second)
+        self.assertEqual(self.coverage(), ["plan-review/completeness"])
+
+    def test_packet_lifetime_and_reverification_of_same_tree(self):
+        self.start(acceptance={"obligations": [dict(id="validate-change", step="test")]})
+        job = self.reserve("quality")
+        body = json.loads(job["launch"]["task"])
+        parts = body["sections"]
+        self.assertEqual(parts["files"], ["source"])
+        self.assertIn("-base", parts["diff"])
+        self.assertIn("+patch", parts["diff"])
+        self.assertEqual(parts["criteria"]["obligations"][0]["id"], "validate-change")
+        self.assertEqual(parts["checks"]["steps"], [dict(name="test", status="pass")])
+        self.assertNotIn("git diff --check", job["launch"]["task"])
+        self.assertEqual(self.submit(job)["status"], "completed")
+        self.assertEqual(self.coverage(), ["quality"])
+        self.invoke(verification.verify)
+        self.assertEqual(self.coverage(), [])
+        fresh = self.reserve("quality")
+        self.assertEqual(self.submit(fresh, packet=body["reply"]["packet"])["status"], "partial")
+
+    def test_packet_mutation_at_launch_and_after_completion(self):
+        self.start()
+        job = self.reserve("testing")
+        self.db.execute("UPDATE agents SET details=json_remove(details,'$.review_packet_v1')")
+        with self.assertRaisesRegex(ValueError, "route"):
+            self.submit(job)
+        self.db.execute("UPDATE agents SET details=json_set(details,'$.review_packet_v1',json(?))",
+                        (json.dumps(job["review_packet_v1"]),))
+        self.assertEqual(self.submit(job)["status"], "completed")
+        self.db.execute("UPDATE agents SET details=json_set(details,'$.launch.task','changed')")
+        self.assertEqual(self.coverage(), [])
+
+    def test_stale_check_artifact_blocks_native_result(self):
+        self.start()
+        job = self.reserve("quality")
+        path, = self.db.execute("SELECT path FROM artifacts WHERE kind='check'").fetchone()
+        (self.registry.root / path).write_text("{}")
+        event = self.submit(job)
+        self.assertIn("changed inputs", event["problems"])
+        self.assertNotIn("reviewer_v1", event)
+
+    def test_older_frozen_policy_retains_its_original_receipt_contract(self):
+        original = life._record
+
+        def legacy(registry, db, row, kind, details, current=None):
+            if kind == "new":
+                details["routing_v1"].pop("review_packet_v1")
+            original(registry, db, row, kind, details, current)
+
+        with patch.object(life, "_record", legacy):
+            self.start()
+        with self.assertRaisesRegex(ValueError, "packet review"):
+            self.expanded()
+        job = self.reserve("testing")
+        self.assertNotIn("task", job["launch"])
+        self.assertEqual(self.report(job)["status"], "completed")
+        self.assertEqual(self.coverage(), ["testing"])
+
+    def test_packet_flag_alone_requires_authentication_of_historical_receipts(self):
+        original = life._record
+
+        def without_policy(registry, db, row, kind, details, current=None):
+            if kind == "new":
+                details.pop("review_policy")
+            original(registry, db, row, kind, details, current)
+
+        with patch.object(life, "_record", without_policy):
+            self.start()
+        job = self.reserve("testing")
+        # The old unbound JSON path stored complete=True without a legacy marker.
+        reply = self.packet_receipt(job)["summary"]
+        with patch.object(dispatch, "_assess_review", return_value=dict(complete=True, missing=[])):
+            self.assertEqual(self.report(job, summary=reply)["status"], "completed")
+        self.assertEqual(self.coverage(), [])
+        self.assertEqual(self.report(self.reserve("quality"))["status"], "completed")
+        self.assertEqual(self.coverage(), ["quality"])
+
+    def test_missing_coverage_retries_with_bounded_expansion(self):
+        self.start("".join(f"line {n}\n" for n in range(6200)))
+        first = self.reserve("testing")
+        self.assertLessEqual(len(first["launch"]["task"].encode()), review_packet.INITIAL_BYTES)
+        self.assertEqual(first["review_packet_v1"]["gaps"], ["diff"])
+        event = self.submit(first, missing=[])
+        self.assertEqual(event["review_result_v1"], dict(complete=False, missing=["diff"]))
+        self.assertEqual(event["status"], "partial")
+        self.assertFalse(attempt_state(self.db.execute("SELECT * FROM agents").fetchone()).creditable)
+        self.assertFalse(active_slots(self.db, self.task))
+        self.discard(first)
+        self.db.execute("""UPDATE agents SET details=json_set(details,'$.review_result_v1.missing',
+                           json('["NEVER_TRANSFER"]'))""")
+        hint = guidance.next_action(self.registry, self.task)
+        self.assertEqual(hint["brief"]["review_packet_v1"]["missing"], ["diff"])
+        fresh = self.reserve("testing")
+        self.assertNotIn("NEVER_TRANSFER", fresh["launch"]["task"])
+        self.assertLessEqual(len(fresh["launch"]["task"].encode()), review_packet.MAX_BYTES)
+        self.assertIn("+line 6199", fresh["launch"]["task"])
+        self.assertEqual(fresh["review_packet_v1"]["gaps"], [])
+        self.assertEqual(self.submit(fresh)["status"], "completed")
+        self.assertEqual(self.coverage(), ["testing"])
+
+    def test_large_unchanged_context_keeps_distant_changes_and_amends_from_index(self):
+        lines = [f"source line {n}\n" for n in range(9000)]
+        self.file.write_text("".join(lines))
+        self.git("add", "source")
+        self.git("commit", "-qm", "context")
+        lines[20] = "first edit\n"
+        lines[-20] = "last edit\n"
+        self.start("".join(lines))
+        first = self.reserve("quality")
+        text = first["launch"]["task"]
+        for line in ("+first edit", "+last edit", "source line 21", "source line 8979"):
+            self.assertIn(line, text)
+        self.assertNotIn("source line 40", text)
+        self.assertEqual(self.submit(first, missing=["context"])["status"], "partial")
+        self.discard(first)
+        retry = self.reserve("quality")
+        self.assertIn("source line 40", retry["launch"]["task"])
+        self.assertEqual(self.submit(retry)["status"], "completed")
+
+    def test_missing_sections_count_against_retry_quota(self):
+        self.start(budgets={"max_retries": 0})
+        job = self.reserve("testing")
+        result = self.submit(job, covered=["diff"])
+        self.assertIn("criteria", result["review_result_v1"]["missing"])
+        self.discard(job)
+        with self.assertRaisesRegex(ValueError, "retry budget"):
+            self.reserve("testing")
+        self.assertEqual(self.coverage(), [])
+
+    def test_untrusted_tools_and_non_packet_results_never_count(self):
+        self.start()
+        for role, args in zip(dispatch.REVIEW["5"], (
+                dict(tools=["shell"]), dict(metrics={"tools": 1}), dict(summary="checked"),
+                dict(host={"permissionWaits": [{"runId": "wrong"}]}), dict(missing=["../../other"]))):
+            job = self.invoke(dispatch.reserve, role=role, capabilities=dict(capabilities(), tools=["shell", "read"]))
+            self.assertIn("packet-only", job["launch"]["task"])
+            self.assertEqual(self.submit(job, **args)["status"], "partial")
+            self.discard(job)
+        self.assertEqual(self.coverage(), [])
+
+    def test_bound_parent_cannot_bypass_packet_acknowledgement_with_legacy_prose(self):
+        self.start(thread_id="parent")
+        job = self.reserve("quality")
+        event = self.report(job, summary="No defects found")
+        self.assertEqual(event["status"], "partial")
+        self.assertNotIn("reviewer_v1", event)
+        self.discard(job)
+        self.assertEqual(self.coverage(), [])
+
+    def test_unbound_parent_requires_packet_coverage_and_complete_receipt(self):
+        self.start()
+        job = self.reserve("quality")
+        prose = "I could not complete the review"
+        self.assertFalse(review_packet.assess(job["review_packet_v1"], prose, legacy=True)["complete"])
+        event = self.report(job, summary=prose)
+        self.assertEqual(event["status"], "partial")
+        self.assertNotIn("reviewer_v1", event)
+        self.discard(job)
+        retry = self.reserve("quality")
+        reply = dict(json.loads(retry["launch"]["task"])["reply"], summary="Reviewed the comparison.")
+        event = self.report(retry, summary=json.dumps(reply))
+        self.assertEqual(event["status"], "partial")
+        self.assertNotIn("reviewer_v1", event)
+        self.discard(retry)
+        self.assertEqual(self.coverage(), [])
+
+    def test_packet_reply_requires_both_native_bindings_and_execution(self):
+        self.start()
+        for role, missing in (("testing", "childRunId"), ("quality", "executedModel")):
+            job = self.reserve(role)
+            receipt = self.packet_receipt(job)
+            field = "observed" if missing == "executedModel" else "host"
+            del receipt[field][missing]
+            event = self.typed(job, receipt, status="completed")
+            self.assertEqual(event["status"], "partial")
+            self.assertNotIn("reviewer_v1", event)
+            self.discard(job)
+        self.assertEqual(self.coverage(), [])
+
+    def external_step(self):
+        self.dependency(("helper\n" + "line \U00010400\n" * 7600).encode())
+        self.start(thread_id="parent")
+        for step in ("5", "6"):
+            for role in dispatch.REVIEW[step]:
+                job = self.reserve(role)
+                self.assertNotIn("arrival", json.loads(job["launch"]["task"]))
+                self.assertEqual(self.submit(job)["status"], "completed")
+            self.end(step)
+            self.begin(str(int(step) + 1))
+            self.invoke(verification.review_index)
+
+    def external(self):
+        self.external_step()
+        job = self.expanded(dict(path="lib/helper.go", first=1, last=7601), role="external-review")
+        self.assertTrue(job["launch"]["task"].startswith('{"arrival":'))
+        return job
+
+    def typed(self, job, payload, **options):
+        with patch("sys.stdin", io.StringIO(json.dumps(payload))):
+            return self.invoke(receipts.submit, request_id=job["request_id"], **options)
+
+    def read_receipt(self, job, *, bind=True):
+        native = self.native(job)
+        thread, run = native["childThreadId"], native["childRunId"]
+        item = dict(position=3, itemId="opaque%3A+item", messageId="sent-message")
+        if bind:
+            self.typed(job, dict(host=dict(native, status="running", reviewDelivery=item)), status="running")
+        task_text = job["launch"]["task"]
+        summary = json.dumps(dict(json.loads(task_text)["reply"], tools=["t3_thread_read"], summary="Reviewed."))
+        items = [dict(item, runId=run, type="user_message", createdBy="agent", creationSource="mcp",
+                      senderThreadId="parent", sha256=hashlib.sha256(task_text.encode()).hexdigest())]
+        data = task_text.encode("utf-16-le")
+        self.assertTrue(120000 < len(data) <= 160000)
+        for n in range(4):
+            request = dict(threadId=thread, itemId=item["itemId"], maxCharsPerItem=20000)
+            if n:
+                request.update(textOffset=n * 20000)
+            page = dict(item, threadId=thread, runId=run, type="user_message",
+                        sha256le=hashlib.sha256(data[n*40000:(n+1)*40000]).hexdigest(),
+                        nextTextOffset=(n+1)*20000 if n < 3 else None)
+            items.append(dict(position=4+n, runId=run, itemId=f"call-{n}", type="dynamic_tool",
+                              toolName="t3-code.t3_thread_read", input=request, page=page))
+        for pos, kind, text in ((8, "assistant_message", summary), (9, "checkpoint", "[]")):
+            items.append(dict(position=pos, runId=run, itemId=kind, type=kind,
+                              sha256=hashlib.sha256(text.encode()).hexdigest()))
+        proof = dict(threadId=thread, latestRunId=run, parentThreadId="parent", status="completed",
+                     pendingRequestCount=0, clientRequestId=job["request_id"], itemCount=10, items=items)
+        target = job["launch"]["target"]
+        return dict(host=settled(**native, permissionWaits=[], changedFiles=[], runtimeMode="auto",
+                                 interactionMode="plan", reviewActivity=proof),
+                    observed=dict(target, executedModel=target["model"]), summary=summary,
+                    metrics=dict(tools=4, toolsWithoutEdits=4))
+
+    def test_external_review_exact_incoming_pages_only(self):
+        job = self.external()
+        receipt = self.read_receipt(job)
+        event = self.typed(job, receipt)
+        self.assertEqual(event["status"], "completed", event)
+        self.assertEqual(event["reviewer_v1"]["coverage"]["delivery_reads"], 4)
+        self.assertEqual(self.coverage(), ["external-review"])
+        self.assertNotIn("sha256le", json.dumps(event))
+        with self.assertRaisesRegex(ValueError, "replayed"):
+            self.typed(job, receipt)
+        self.end("7")
+
+    def test_external_review_bound_delivery_with_zero_tools(self):
+        job = self.external()
+        payload = self.read_receipt(job)
+        proof = payload["host"]["reviewActivity"]
+        payload["summary"] = json.dumps(dict(json.loads(payload["summary"]), tools=[]))
+        payload["metrics"] = dict(tools=0, toolsWithoutEdits=0)
+        proof.update(itemCount=5, items=[proof["items"][0], dict(
+            proof["items"][-2], position=4, sha256=hashlib.sha256(payload["summary"].encode()).hexdigest())])
+        event = self.typed(job, payload)
+        self.assertEqual(event["status"], "completed", event)
+        self.assertNotIn("delivery_reads", event["review_result_v1"])
+
+    def test_explicit_partial_cannot_credit_even_complete_delivery(self):
+        job = self.external()
+        event = self.typed(job, self.read_receipt(job), status="partial", settle=True)
+        self.assertEqual(event["status"], "partial")
+        self.assertEqual(event["review_result_v1"], dict(complete=False, missing=[], delivery_reads=4))
+        self.assertNotIn("reviewer_v1", event)
+        self.discard(job)
+        self.assertEqual(self.coverage(), [])
+
+    def test_explicit_partial_validates_bound_pages_without_credit(self):
+        job = self.external()
+        payload = self.read_receipt(job)
+        payload["summary"] = json.dumps(dict(json.loads(payload["summary"]), missing=["context"]))
+        proof = payload["host"]["reviewActivity"]
+        proof["items"][-2]["sha256"] = hashlib.sha256(payload["summary"].encode()).hexdigest()
+        event = self.typed(job, payload, status="partial", settle=True)
+        self.assertEqual(event["status"], "partial")
+        self.assertEqual(event["review_result_v1"], dict(complete=False, missing=["context"], delivery_reads=4))
+        self.assertNotIn("reviewer_v1", event)
+        self.discard(job)
+        self.assertEqual(self.coverage(), [])
+        retry = self.expanded(dict(path="lib/helper.go", first=1, last=7601), role="external-review")
+        payload = self.read_receipt(retry)
+        payload["host"]["reviewActivity"]["items"][1]["page"]["sha256le"] = "0" * 64
+        event = self.typed(retry, payload, status="partial", settle=True)
+        self.assertEqual(event["review_result_v1"]["violation"], "tool use")
+        self.discard(retry)
+        self.assertEqual(self.coverage(), [])
+
+    def test_external_review_cannot_add_delivery_at_settlement_or_claim_reads(self):
+        job = self.external()
+        receipt = self.read_receipt(job, bind=False)
+        self.assertEqual(self.typed(job, receipt)["status"], "partial")
+        self.discard(job)
+        retry = self.expanded(role="external-review")
+        self.assertEqual(self.submit(retry, tools=["t3_thread_read"])["status"], "partial")
+        self.discard(retry)
+        self.assertEqual(self.coverage(), [])
+
+    def test_external_review_rejects_incomplete_and_extra_page_reads(self):
+        job = self.external()
+        for calls in (1, 5):
+            with self.subTest(calls=calls):
+                payload = self.read_receipt(job)
+                proof = payload["host"]["reviewActivity"]
+                items = proof["items"]
+                if calls == 1:
+                    del items[2:5]
+                else:
+                    items.insert(5, dict(items[4], itemId="extra-call"))
+                for position, entry in enumerate(items, start=items[0]["position"]):
+                    entry["position"] = position
+                proof["itemCount"] = items[-1]["position"] + 1
+                payload["metrics"] = dict(tools=calls, toolsWithoutEdits=calls)
+                result = self.typed(job, payload)
+                self.assertEqual(result["status"], "partial")
+                self.assertEqual(result["review_result_v1"]["violation"], "tool use")
+                self.discard(job)
+                if calls == 1:
+                    job = self.expanded(dict(path="lib/helper.go", first=1, last=7601), role="external-review")
+        self.assertEqual(self.coverage(), [])
+
+    def test_delivery_and_activity_require_native_external_review(self):
+        self.start(thread_id="parent")
+        job = self.reserve("quality")
+        native = self.native(job)
+        item = dict(position=3, itemId="request", messageId="message")
+        with self.assertRaisesRegex(ValueError, "external review launch"):
+            self.typed(job, dict(native, status="running", reviewDelivery=item), status="running")
+        with self.assertRaisesRegex(ValueError, "external review settlement"):
+            self.typed(job, settled(**native, reviewActivity={}))
+        self.assertEqual(self.submit(job)["status"], "completed")
+
+    def test_external_review_requires_bound_delivery_and_parent_without_adoption(self):
+        job = self.external()
+        native = self.native(job)
+        item = dict(position=3, itemId="opaque%3A+item", messageId="sent-message")
+        for invalid in (None, dict(item, position=True), dict(item, position=0), dict(item, itemId=""),
+                        dict(item, messageId=" "), dict(item, threadId="foreign")):
+            with self.subTest(item=invalid), self.assertRaisesRegex(ValueError, "invalid T3 review delivery"):
+                self.typed(job, dict(native, status="running", reviewDelivery=invalid), status="running")
+        with self.assertRaisesRegex(ValueError, "external review launch"):
+            self.typed(job, dict(native, status="running", reviewDelivery=item), status="running", adopt=True)
+        payload = self.read_receipt(job)
+        with self.assertRaisesRegex(ValueError, "external review settlement"):
+            self.typed(job, payload, adopt=True)
+        payload["host"]["reviewActivity"]["parentThreadId"] = "other"
+        self.assertEqual(self.typed(job, payload)["status"], "partial")
+        self.discard(job)
+        self.assertEqual(self.coverage(), [])
+
+    def test_external_review_rejects_pages_for_a_different_delivery(self):
+        job = self.external()
+        item = dict(position=3, itemId="another-item", messageId="sent-message")
+        self.typed(job, dict(self.native(job), status="running", reviewDelivery=item), status="running")
+        result = self.typed(job, self.read_receipt(job, bind=False))
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["review_result_v1"]["violation"], "tool use")
+        self.discard(job)
+        self.assertEqual(self.coverage(), [])
+
+    def test_external_review_rejects_ambiguous_activity_and_missing_evidence(self):
+        job = self.external()
+        payload = self.read_receipt(job)
+        row = self.db.execute("SELECT * FROM agents WHERE request_id=?", (job["request_id"],)).fetchone()
+        details = json.loads(row["details"])
+        details.update(summary=payload["summary"])
+        self.assertIsNone(review_packet.transport(self.db, row, details, payload["host"],
+                                                  payload["metrics"], native=False))
+        self.assertFalse(review_packet.assess(job["review_packet_v1"], json.dumps(
+            dict(json.loads(payload["summary"]), tools=[])), reads=4)["complete"])
+        for change in (
+            lambda h, p, a, m: h.pop("permissionWaits"),
+            lambda h, p, a, m: h.update(permissionWaits=[{}]),
+            lambda h, p, a, m: h.pop("changedFiles"),
+            lambda h, p, a, m: h.update(reviewActivity=True),
+            lambda h, p, a, m: p.update(latestRunId="old"),
+            lambda h, p, a, m: p.update(clientRequestId="other"),
+            lambda h, p, a, m: p.update(threadId="foreign"),
+            lambda h, p, a, m: p.update(parentThreadId="foreign"),
+            lambda h, p, a, m: p.update(itemCount=11),
+            lambda h, p, a, m: p.update(pendingRequestCount=False),
+            lambda h, p, a, m: a[0].update(sha256="0"*64),
+            lambda h, p, a, m: a[0].update(messageId="other"),
+            lambda h, p, a, m: a[0].update(senderThreadId="other"),
+            lambda h, p, a, m: a[0].update(type="assistant_message"),
+            lambda h, p, a, m: a[1].update(toolName="shell"),
+            lambda h, p, a, m: a[1]["input"].update(textOffset=0),
+            lambda h, p, a, m: a[1]["input"].update(view="activity"),
+            lambda h, p, a, m: a[1]["input"].update(threadId="other"),
+            lambda h, p, a, m: a[1]["input"].update(itemId="other"),
+            lambda h, p, a, m: a[1]["input"].update(maxCharsPerItem=20000.0),
+            lambda h, p, a, m: a[2]["input"].update(textOffset=40000),
+            lambda h, p, a, m: a[2].update(runId="old"),
+            lambda h, p, a, m: a[2].update(itemId=a[1]["itemId"]),
+            lambda h, p, a, m: a[2]["page"].update(sha256le="0"*64),
+            lambda h, p, a, m: a[2]["page"].update(nextTextOffset=None),
+            lambda h, p, a, m: a[3].update(type="command_execution"),
+            lambda h, p, a, m: a[4].update(output="raw"),
+            lambda h, p, a, m: a[5].update(sha256="1"*64),
+            lambda h, p, a, m: (a.pop(2), p.update(itemCount=9)),
+            lambda h, p, a, m: (a.append(a[1]), p.update(itemCount=11)),
+            lambda h, p, a, m: m.pop("tools"),
+            lambda h, p, a, m: m.update(toolsWithoutEdits=3),
+            lambda h, p, a, m: m.update(repeats=1),
+        ):
+            bad = deepcopy(payload)
+            host = bad["host"]
+            proof = host["reviewActivity"]
+            change(host, proof, proof["items"], bad["metrics"])
+            with self.subTest(line=change.__code__.co_firstlineno):
+                self.assertIsNone(review_packet.transport(self.db, row, details, host, bad["metrics"], native=True))
+        payload["host"].pop("reviewActivity")
+        payload["metrics"] = dict(tools=0, toolsWithoutEdits=0)
+        payload["summary"] = json.dumps(dict(json.loads(payload["summary"]), tools=[]))
+        self.assertEqual(self.typed(job, payload)["status"], "partial")
+        self.discard(job)
+        self.assertEqual(self.coverage(), [])
+
+    def test_sensitive_file_omitted_across_layers_and_retry(self):
+        removed = self.root / "removed.yaml"
+        context = self.root / "context.yaml"
+        removed.write_text("db:\n  password: >-\n    FAKE_REMOVED\n")
+        block = "db:\n  password: |\n" + "    filler\n" * 60 + "    FAKE_CONTEXT\n"
+        context.write_text(block + "ordinary: old\n")
+        self.git("add", "removed.yaml", "context.yaml")
+        self.git("commit", "-qm", "synthetic configuration")
+        self.run_task("review-only", review_policy="standard")
+        removed.write_text("ordinary: FAKE_STAGED\n")
+        context.write_text(block + "ordinary: FAKE_EDIT\n")
+        added = self.root / "added.yaml"
+        added.write_text("ordinary: FAKE_EARLIER_LAYER\n")
+        self.git("add", "removed.yaml", "added.yaml")
+        removed.write_text("ordinary: FAKE_LATER_LAYER\n")
+        added.write_text("db:\n  password: |\n    FAKE_ADDED\n")
+        (self.root / "new.yaml").write_text("password: synthetic FAKE_TAIL\nordinary: FAKE_OTHER\n")
+        self.file.write_text("safe independent change\n")
+        self.assertTrue(self.invoke(verification.verify)["green"])
+        self.begin("5")
+        index = self.invoke(verification.review_index, impacts=["logic"])
+        stored = read_artifact(self.registry, index["artifact_id"])
+        first = self.reserve("quality")
+        self.assertFalse("FAKE_" in first["launch"]["task"])
+        self.assertFalse("FAKE_" in stored)
+        self.assertEqual(index["risk"], "critical")
+        self.assertEqual({entry["path"] for entry in json.loads(stored)["comparison"]["omitted"]},
+                         {"removed.yaml", "context.yaml", "added.yaml", "new.yaml"})
+        self.assertEqual(self.submit(first, missing=["context"])["status"], "partial")
+        self.discard(first)
+        retry = self.reserve("quality")
+        for job in (first, retry):
+            body = json.loads(job["launch"]["task"])
+            self.assertFalse("FAKE_" in job["launch"]["task"])
+            self.assertIn("+safe independent change", body["sections"]["diff"])
+            self.assertEqual(body["gaps"], ["diff"])
+            self.assertNotIn("diff", body["reply"]["covered"])
+        self.assertTrue(retry["review_packet_v1"]["expanded"])
+        event = self.submit(retry, covered=retry["review_packet_v1"]["required"], missing=[])
+        self.assertEqual(event["status"], "partial")
+        self.assertEqual(event["review_result_v1"]["missing"], ["diff"])
+
+    def test_old_redacted_comparison_is_checked_before_compaction(self):
+        self.start()
+        row = life.state(self.db, self.task)
+        requirements = life.requirements(self.registry, self.task)
+        before = dict(review_context_v1=review_packet.context(self.registry, row, requirements))
+        step = dict(dispatch.active(self.db, self.task))
+        details = json.loads(step["details"])
+        index = details["index"]
+        original = json.loads(read_artifact(self.registry, index["artifact_id"]))
+
+        def legacy_artifact(registry, task, artifact_id, *, kind):
+            if kind == "index":
+                return json.dumps(original)
+            return read_artifact(registry, artifact_id)
+
+        for warning in ("[REDACTED]", "password: [REDACTED]", "password: |"):
+            original["comparison"]["patch"] = (
+                "diff --git a/source b/source\n@@ -1,64 +1,64 @@\n "
+                + warning + "\n" + "   filler\n" * 60 + "   FAKE_CONTEXT\n-old\n+new\n")
+            index["index_digest"] = review_packet.layers_digest(original)
+            step["details"] = json.dumps(details)
+            with self.subTest(warning=warning), patch.object(
+                    review_packet, "read_task_artifact", side_effect=legacy_artifact):
+                for expanded in (False, True):
+                    parts, gaps = review_packet._material(self.registry, row, step, requirements, before, expanded)
+                    self.assertEqual(parts["diff"], "")
+                    self.assertIn("diff", gaps)
+
+    def test_sensitive_diff_never_reaches_external_pages(self):
+        self.external_step()
+        (self.root / "config.yaml").write_text("db:\n  password: |\n    FAKE_EXTERNAL\n")
+        self.file.write_text("safe line\n" * 6000)
+        self.assertTrue(self.invoke(verification.verify)["green"])
+        self.invoke(verification.review_index)
+        first = self.reserve("external-review")
+        self.assertFalse("FAKE_EXTERNAL" in first["launch"]["task"])
+        self.assertEqual(self.submit(first, missing=[])["status"], "partial")
+        self.discard(first)
+        job = self.reserve("external-review")
+        text = job["launch"]["task"]
+        self.assertEqual(job["review_packet_v1"]["delivery_v1"], "t3_thread_read")
+        self.assertFalse("FAKE_EXTERNAL" in text)
+        self.assertEqual(json.loads(text)["gaps"], ["diff"])
+        event = self.typed(job, self.read_receipt(job))
+        self.assertEqual(event["status"], "partial")
+        self.assertEqual(event["review_result_v1"], dict(complete=False, missing=["diff"], delivery_reads=4))
+
+    def test_sensitive_gaps_and_profile_isolation(self):
+        self.dependency()
+        peer = Registry(self.product, "other")
+        self.addCleanup(peer.close)
+        peer.db.execute("INSERT INTO tasks(id,title,status) VALUES('AL-001','NEVER_STORE','completed')")
+        self.run_task("review-only")
+        (self.root / ".env").write_text("NEVER_STORE\n")
+        self.file.write_text("password=synthetic NEVER_STORE\n")
+        self.invoke(verification.verify)
+        self.begin("5")
+        self.invoke(verification.review_index)
+        with self.assertRaisesRegex(ValueError, "incomplete or unsafe"):
+            self.expanded()
+        job = self.reserve("testing")
+        self.assertNotIn(".env", job["launch"]["task"])
+        self.assertNotIn("NEVER_STORE", job["launch"]["task"])
+        self.assertNotIn(str(self.product), job["launch"]["task"])
+        self.assertEqual(self.submit(job, missing=[])["status"], "partial")
+        self.discard(job)
+        with patch.object(self.registry, "profile", "other"), self.assertRaisesRegex(ValueError, "profile"):
+            self.reserve("testing")
+
+
+class ReviewTests(PacketFixture):
     def start_review(self, level="standard", *, impact="logic", filename="helper.py"):
         self.helper = self.root / filename
         self.helper.write_text("# Existing note\nvalue = 42\n")
@@ -30,14 +883,84 @@ class ReviewTests(PipelineFixture):
     def carry(self, role="documentation"):
         return self.invoke(reviews.carry, role=role, reason="Only independent helper prose changed")
 
+    def test_carry_excludes_changed_excerpt_sources(self):
+        self.start_review()
+        job = self.expanded(dict(path="helper.py", first=1, last=1), role="documentation")
+        self.assertEqual(self.submit(job)["status"], "completed")
+        self.assertEqual(self.submit(self.reserve("simplification"))["status"], "completed")
+        self.revise()
+        with self.assertRaises(ValueError):
+            self.carry()
+        self.carry("simplification")
+        self.assertEqual(self.coverage(), ["simplification"])
+
+    def test_previously_completed_legacy_packet_cannot_count_or_carry(self):
+        self.start_review()
+        job = self.reserve("documentation")
+        self.legacy_completion(job)
+        self.assertEqual(self.coverage(), [])
+        self.revise()
+        with self.assertRaisesRegex(ValueError, "reviewer evidence"):
+            self.carry()
+
+    def test_uncredited_packet_can_be_replaced_on_same_inputs(self):
+        self.start_review()
+        self.legacy_completion(self.reserve("documentation"))
+        for role in ("testing", "implementation", "quality"):
+            self.submit(self.reserve(role))
+        hint = guidance.next_action(self.registry, self.task)
+        self.assertEqual(hint["next_action"], "dispatch")
+        self.assertEqual((hint["brief"]["role"], hint["brief"]["attempt"]), ("documentation", 2))
+        retry = self.reserve("documentation")
+        self.assertEqual(retry["attempt"], 2)
+        with self.assertRaisesRegex(ValueError, "duplicate attempt"):
+            self.reserve("documentation")
+        self.submit(retry)
+        self.assertIn("documentation", self.coverage())
+        with self.assertRaisesRegex(ValueError, "duplicate attempt"):
+            self.reserve("documentation")
+
+    def test_uncredited_packet_still_spends_retry_budget(self):
+        self.start(budgets={"max_retries": 0})
+        self.legacy_completion(self.reserve("testing"))
+        self.assertEqual(guidance.next_action(self.registry, self.task)["next_action"], "checkpoint_budget_exhausted")
+        with self.assertRaisesRegex(ValueError, "retry budget"):
+            self.reserve("testing")
+
+    def test_carry_requires_proof_for_each_unchanged_excerpt_source(self):
+        self.dependency()
+        self.start_review()
+        job = self.expanded(role="documentation")
+        self.assertEqual(self.submit(job)["status"], "completed")
+        self.revise()
+        self.carry()
+        self.assertEqual(self.coverage(), ["documentation"])
+        self.db.execute("UPDATE agents SET details=json_remove(details,'$.launch.task')")
+        self.assertEqual(self.coverage(), [])
+
+    def test_carry_rejects_excerpt_absent_from_both_dependency_indexes(self):
+        self.dependency()
+        classify = reviews.classify
+
+        def incomplete(registry, row, index, impacts, tree):
+            classify(registry, row, index, impacts, [entry for entry in tree if entry[0] != "lib/helper.go"])
+
+        with patch.object(reviews, "classify", incomplete):
+            self.start_review()
+            self.assertEqual(self.submit(self.expanded(role="documentation"))["status"], "completed")
+            self.revise()
+        with self.assertRaisesRegex(ValueError, "unproven review excerpt"):
+            self.carry()
+
     def test_late_reviewer_model_mismatch_revokes_current_and_carried_evidence(self):
         self.start_review()
         original = self.reserve("documentation")
-        self.report(original, host=dict(taskId="doc", childThreadId="doc-thread", changedFiles=[]))
+        self.report(original, host=dict(self.native(original), taskId="doc", childThreadId="doc-thread",
+                                        changedFiles=[]))
         self.revise()
         self.carry()
         current = self.reserve("testing")
-        self.report(current, host=dict(taskId="tests", childThreadId="test-thread"))
+        self.report(current, host=dict(self.native(current), taskId="tests", childThreadId="test-thread"))
         before = guidance.next_action(self.registry, self.task)["coverage"]
         self.assertEqual(before["reviewed"], ["documentation", "testing"])
         self.assertEqual(before["carried"], ["documentation"])
@@ -231,11 +1154,14 @@ class ReviewTests(PipelineFixture):
         def legacy(registry, db, row, kind, details, current=None):
             if kind == "new":
                 details = {k: v for k, v in details.items() if k != "review_policy"}
+                details["routing_v1"].pop("review_packet_v1")
             original(registry, db, row, kind, details, current)
 
         with patch.object(life, "_record", legacy):
             self.start_review("strict")
-        self.report(self.reserve("documentation"))
+        job = self.reserve("documentation")
+        self.assertNotIn("review_packet_v1", job)
+        self.assertEqual(self.report(job, summary="Checked")["status"], "completed")
         row = life.state(self.db, self.task)
         self.assertIsNone(reviews.selected(self.registry, row))
         self.assertEqual(guidance.next_action(self.registry, self.task)["coverage"]["reviewed"], ["documentation"])

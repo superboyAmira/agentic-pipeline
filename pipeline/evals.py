@@ -27,6 +27,36 @@ def mutate(suite):
     return mutations.run(suite)
 
 
+def mutation_report(catalogue, observations):
+    """Score each defect once. A missing or ineffective injection cannot earn credit."""
+    names = list(catalogue)
+    if not names or len(names) != len(set(names)):
+        raise ValueError("expected distinct mutation names")
+    results = {}
+    for row in observations:
+        name = row["name"]
+        if name not in names or name in results or type(row["effective"]) is not bool:
+            raise ValueError("invalid mutation evidence")
+        scores = {key: row.get(key) for key in ("feature", "independent")}
+        if any(value is not None and type(value) is not bool for value in scores.values()):
+            raise ValueError("invalid detector result")
+        if not row["effective"] and any(value is not None for value in scores.values()):
+            raise ValueError("ineffective mutation cannot be scored")
+        results[name] = row
+    effective = [name for name in names if results.get(name, {}).get("effective")]
+
+    def detector(key):
+        return dict(detected=[n for n in effective if results[n].get(key) is True],
+                    missed=[n for n in effective if results[n].get(key) is False],
+                    unknown=[n for n in names if results.get(n, {}).get(key) is None])
+
+    feature, independent = detector("feature"), detector("independent")
+    union = [n for n in names if n in feature["detected"] or n in independent["detected"]]
+    return dict(expected=len(names), effective=effective, feature=feature, independent=independent,
+                independent_only=[n for n in independent["detected"] if n in feature["missed"]],
+                union=union, complete=not feature["unknown"] and not independent["unknown"])
+
+
 def _label(value):
     if (not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", value)
             or sensitive_name(value)):

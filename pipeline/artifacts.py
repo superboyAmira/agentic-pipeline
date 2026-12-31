@@ -139,6 +139,17 @@ def read_artifact(registry, artifact_id: str) -> str:
     return data.decode()
 
 
+def read_task_artifact(registry, task_id, artifact_id, *, kind, name=None, label="task"):
+    """Require an exact purpose and task before opening private artifact bytes."""
+    registry.check_storage()
+    row = registry.db.execute(
+        "SELECT name FROM artifacts WHERE task_id=? AND id=? AND kind=?",
+        (task_id, artifact_id, kind)).fetchone()
+    if row is None or (name is not None and row["name"] != name):
+        raise ValueError(f"missing or mismatched {label} artifact")
+    return read_artifact(registry, artifact_id)
+
+
 def _git(workspace, *args):
     env = {key: val for key, val in os.environ.items() if not key.startswith("GIT_")}
     env.update(LC_ALL="C", GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1")

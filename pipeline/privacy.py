@@ -25,6 +25,9 @@ _PRIVATE = re.compile(
     r"-----BEGIN [^-\n]*PRIVATE KEY-----.*?(?:-----END [^-\n]*PRIVATE KEY-----|\Z)", re.S
 )
 _HEADER = re.compile(r"(?im)\b(authorization|(?:set-)?cookie)\s*:\s*[^\r\n]+")
+_SOURCE_KEY = re.compile(
+    r"""(?im)^[+ -]?[ \t]*(?:-[ \t]+)?["']?[\w.-]*(?:""" + _SECRET.pattern + r""")[\w.-]*["']?[ \t]*:"""
+)
 _ASSIGNMENT = re.compile(
     r"""(?ix)(?<![\w.-])([\w.-]*(?:pass(?:word|wd|phrase)|secret|token|api[-_ ]?key|"""
     r"""private[-_ ]?key|access[-_ ]?key|credential|authorization|cookie)[\w.-]*"""
@@ -76,8 +79,18 @@ def redact(value):
         text = _HEADER.sub(r"\1: " + REDACTED, text)
         text = _TOKEN.sub(REDACTED, text)
         text = _URL.sub(r"\1" + REDACTED + "@", text)
-        return _ASSIGNMENT.sub(r"\1" + REDACTED, text)
+        text = _ASSIGNMENT.sub(r"\1" + REDACTED, text)
+        # The index builder checks each Git patch separately and omits every
+        # layer of the path on this sentinel. Never retain scalar continuations.
+        if value.startswith("diff --git ") and (REDACTED in text or _SOURCE_KEY.search(value)):
+            return REDACTED
+        return text
     return value
+
+
+def sensitive_source(text: str) -> bool:
+    """Check the complete source before selecting lines or compacting a diff."""
+    return bool(REDACTED in text or _SOURCE_KEY.search(text) or redact_output(text) != text)
 
 
 def safe_json(value) -> str:

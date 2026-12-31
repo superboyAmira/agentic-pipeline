@@ -116,6 +116,21 @@ the launch succeeded. Without conclusive evidence, leave the reservation
 blocked and report which IDs and evidence are missing. Never redispatch,
 invent a host identity or treat a missing lookup as proof of non-dispatch.
 
+Follow T3 completion wakes without polling. `cancel_requested` acknowledges
+only a request. Keep the job outstanding. On continuation, if a notification
+is missing but T3 confirms the delegated work has settled, check for an
+existing receipt first. Consume the outstanding terminal result once via
+`task_status` if authorized. Match the reserved request, task, thread and
+run, verify native settlement and reconcile the receipt and any effects
+before disposition or replacement. For a [dedicated review child](roles.md#review-packets)
+use the actual review task and run. A terminal `READY` proves only
+initialization. Never resend a packet to resolve uncertain delivery.
+For [marked external reviews](roles.md#truncated-external-review) check
+the original running delivery binding and the complete terminal activity
+before settlement. Never add a missing binding after the fact, replay
+scoped terminal evidence or adopt reads across generations. Settle
+uncertain completed work as partial without proof and reconcile normally.
+
 Example for a stopped run, one confirmed child completion, one independently
 confirmed stopped check and inspected edits. Use only the flags that apply.
 
@@ -123,19 +138,29 @@ confirmed stopped check and inspected edits. Use only the flags that apply.
 ap resume AL-007 --owner next-parent --generation 3 \
   --thread-id "$thread_id" --environment-id "$environment_id" \
   --stopped '{"owner":"old-parent","run_id":"old-run","status":"stopped","source":"operator confirmed termination"}' \
-  --jobs '[{"request_id":"pipeline:abc","taskId":"native-id","childRunId":"native-run","status":"completed","workState":"result_available","hasPendingChildRuns":false,"source":"T3 terminal receipt"}]' \
+  --jobs '[{"request_id":"pipeline:abc","clientRequestId":"pipeline:abc","taskId":"native-id","childThreadId":"native-thread","childRunId":"native-run","status":"completed","workState":"result_available","hasPendingChildRuns":false,"source":"T3 terminal receipt"}]' \
   --checks '[{"verification_id":"ID","status":"stopped","source":"operator confirmed check process exited"}]' \
   --changes '{"fingerprint":"actual-current-fingerprint","source":"inspected diff and untracked files"}'
 ```
 
-Supply exactly one `--jobs` proof per unresolved `request_id`, with `source`
-and `status`. Match `clientRequestId` and all bound identities. Include known
-`childThreadId` and `environmentId`. Non-null `runId`, `childRunId` and
+Build the `--jobs` array only from `jobs.entries` on every page of
+`ap recovery "$id"`. Supply one proof with `source` and `status` per
+unresolved, nonterminal `request_id`. Exclude `pending_results.entries`.
+Those attempts are already terminal and need disposition after takeover
+according to each entry's `action`.
+
+Match all bound identities and include a known `environmentId`. A complete
+native proof must itself include `clientRequestId` matching `request_id`,
+`taskId`, `childThreadId` and a native run ID. Earlier receipts cannot fill
+missing bindings. Non-null `runId`, `childRunId` and
 `latestTerminalRunId` must agree with each other and the bound native run.
 
 - Native receipts require `taskId`, explicit `status` (completed, failed or
-  cancelled), `workState=result_available` and `hasPendingChildRuns=false`.
+  cancelled or interrupted), `workState=result_available` and `hasPendingChildRuns=false`.
   Apply the same settlement checks as terminal records in roles.md.
+  An incomplete legacy proof may establish termination but cannot include
+  `metrics`, native timing fields or the `observed` route. Interruption and
+  settlement after a cancellation request always require complete proof.
 - Keep independent operator proofs separate, without native settlement
   fields. Use `stopped` with the real `taskId` for proven termination, or
   `not_dispatched` only for positive proof of an unbound pending intent
@@ -151,7 +176,7 @@ Recheck per-task access and restore the helpers.
 
 - Recheck `pending_results` after takeover. For `adopt_or_discard` inspect
   scope, actual execution and the settled host receipt as in roles.md, then use
-  `printf '%s' "$terminal_json" | mutate receipt --adopt --request-id "$request" --status completed`.
+  `printf '%s' "$terminal_json" | mutate receipt --adopt --request-id "$request"`.
   Inspect the result for problems. Explicitly discard unusable terminal
   attempts with reasons after checking their effects. Never replay accepted
   work. Host completion alone cannot approve an item.
@@ -160,6 +185,55 @@ Recheck per-task access and restore the helpers.
   Run fresh full verification after takeover. Inspect `stage-report` and,
   during step 4, `batch` before continuing the first unfinished obligation.
   A changed generation, stale proof or conflict requires renewed inspection.
+
+## Interrupted groups
+
+Inspect `ap execution "$id"`, `ap recovery "$id"` and `ap next "$id" --view diagnostic`.
+Match the original group, mode, parent run, reason, attribution and submissions.
+For each `unsent` request only the original live owner may begin submission.
+An `ambiguous` request already has a send intent. Reconcile it before any
+other launch. Never send it twice. For takeover, supply `--jobs` only for
+the unresolved requests in `jobs.entries` across all groups and runs.
+Include full native identities, settlement fields, source,
+observed route, known metrics, timing and required changedFiles directly in
+each job, without the receipt envelope or checkout. For isolated adoption
+supply the matching checkout again in the typed receipt. A lost clean binding
+cannot be reconstructed from the final patch. Inspect all failed and
+invalidated attempts and resolve `unresolved_changes` before retrying.
+Once you discard any original group member, discard the remaining stopped
+members after inspection, even if the host reported success. Recheck
+`pending_results` for previously adopted peers invalidated by the discard.
+Resolve every disposition before previewing a new group. A discarded
+scoped repair follows the same-item fixer retry procedure in workflow.md.
+A pending cancellation remains live until positively settled.
+`next.remaining.parallel` counts free slots. A confirmed interruption
+releases the slot, but `unresolved_changes` still blocks dispatch until
+you inspect the writer's changes and record a disposition.
+
+After ownership and change reconciliation inspect isolated `integration.state`.
+At `preflight` run `mutate integrate --group-id "$group"`. If preflight
+failed and the patches are unusable, follow the [group rejection rules](workflow.md#isolated-group-recovery)
+before any integration intent. After rejection check remaining retry
+budget and preview a new group. Never resubmit the rejected requests.
+
+At `base` or `applied` an intent already exists. Resume with
+`mutate integrate --group-id "$group"` even if the parent still looks clean.
+It validates the base or recognizes the exact applied tree and avoids
+double application. Never reject a group after intent. At `intermediate`
+stop and inspect the index, working copy, checks and preserved patches.
+Never reset, overwrite or automatically reapply. For an already integrated
+or settled shared group reverify after takeover and use `accept-group`
+only with a fresh pass. A new preview is for subsequent work.
+
+An isolated integration permission mode mismatch reports the recorded
+child mode and the mode Git produced in scratch before any parent write.
+Check whether a private output `umask` also affected the CLI. For example,
+`0077` can produce `0600` where the child recorded `0644`. Matching private
+modes are valid. Preserve the original checkout permissions. Never widen
+the mask or change file permissions to force a match. If the parent is
+still at the exact base, retry the same group from its original creation
+environment with private output setup confined to a separate subshell.
+If the modes still differ, stop and inspect both environments.
 
 ## Historical identity repair
 
@@ -266,6 +340,20 @@ crossing ownership boundaries and zero denominators give unknown values.
   the sum for steps 5 through 8 by elapsed time. Utilization divides the
   union of settled child reservation-to-result intervals by elapsed time,
   per task and role. This measures occupied time including host waits.
+- `operations.writers` and `reviewers` separate native wall time from
+  reservation utilization. Inspect `agents[].timing` for native endpoints.
+  Peak counts overlapping runs and overlap counts wall seconds with two
+  or more active runs once, including triple overlap. Touching endpoints
+  do not overlap. Missing intervals leave totals unknown. Compare measured
+  versus expected, known usage, open reservations and running receipts.
+  A running receipt is the last recorded observation, never a live poll.
+  Permission waits are a separate union within run intervals.
+- `operations.groups` records each Step 4 decision and writer metrics.
+  `operations.phases` pairs local journal times within a run for isolated
+  preparation (send intent through clean checkout binding), integration
+  (intent through applied confirmation) and parent verification. These
+  include controller time at journal resolution, excluding preflight
+  before intent. Missing or interrupted pairs cannot prove duration.
 - Retries count attempt numbers above one. Rework divides fixer attempts
   by all attempts. Reviewed findings count distinct findings with verdicts.
 - Parent and role shares divide measured input plus output by the complete

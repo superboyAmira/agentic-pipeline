@@ -6,12 +6,13 @@ import sqlite3
 import sys
 
 from . import lifecycle as life, t3
-from .privacy import redact, unique_fields
+from .privacy import REDACTED, redact, unique_fields
 
 
 COLUMNS = {"taskId": "t3_task_id", "childThreadId": "thread_id",
            "environmentId": "environment_id", "runId": "t3_run_id"}
-_HOST = {*COLUMNS, *t3.RUN_IDS, *t3.SETTLEMENT_FIELDS, "status", "clientRequestId", "changedFiles"}
+_HOST = {*COLUMNS, *t3.RUN_IDS, *t3.SETTLEMENT_FIELDS, *t3.TIMING_FIELDS,
+         "status", "clientRequestId", "changedFiles", "checkout", "reviewDelivery", "reviewActivity"}
 _ROUTE = {"providerInstanceId", "driverKind", "model", "options", "executedModel"}
 
 
@@ -46,6 +47,7 @@ def project(raw):
         "threadid", "requestid", "childtaskid", "resultrunid", "provider", "actualmodel", "modelid"}
     for key in host.keys() - _HOST - _ROUTE:
         if (key.lower().replace("_", "").replace("-", "") in aliases
+                or key.lower().startswith(("review", "tool", "activity"))
                 or "pending" in key.lower() or "timeout" in key.lower()):
             _invalid()
     direct = {k: host[k] for k in _ROUTE if k in host}
@@ -55,11 +57,16 @@ def project(raw):
     observed = routes[0] if routes else None
     if observed is not None and (not isinstance(observed, dict) or observed.keys() - _ROUTE):
         _invalid()
-    return dict(host={k: host[k] for k in _HOST if k in host}, observed=observed,
+    projected = {k: host[k] for k in _HOST if k in host}
+    if "checkout" in projected:
+        projected["checkout"] = t3.checkout(projected["checkout"])
+    return dict(host=projected, observed=observed,
                 metrics=raw.get("metrics"), summary=raw.get("summary"))
 
 
-def submit(registry, task_id, owner, generation, *, request_id, status, adopt=False, summary=None):
+def submit(registry, task_id, owner, generation, *, request_id, status=None, adopt=False, summary=None,
+           settle=False):
+    """Omit status for native settlement. Use settle=True for a partial delivery."""
     from .dispatch import record
 
     fields = project(read())
@@ -68,7 +75,7 @@ def submit(registry, task_id, owner, generation, *, request_id, status, adopt=Fa
             raise ValueError("conflicting receipt summaries")
         fields["summary"] = summary
     return record(registry, task_id, owner, generation, request_id=request_id, status=status,
-                  adopt=adopt, structured=True, **fields)
+                  adopt=adopt, structured=True, settle=settle, **fields)
 
 
 def digest(host, status, observed, summary, metrics, adopt):
@@ -97,6 +104,14 @@ def identities(job, host):
             raise ValueError("T3 identity mismatch")
         result[column] = value
     return result
+
+
+def complete(job, host, values):
+    """Require all four bindings on this receipt, never inferred from an earlier turn."""
+    return (host.get("clientRequestId") == job["request_id"] and bool(host.get("childThreadId"))
+            and any(host.get(k) for k in t3.RUN_IDS)
+            and all(values.get(k) and REDACTED not in values[k]
+                    for k in ("t3_task_id", "thread_id", "t3_run_id")))
 
 
 def unique(registry, job, values):

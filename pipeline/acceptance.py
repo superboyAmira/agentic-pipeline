@@ -91,6 +91,16 @@ def inventory_error(spec, evidence):
     return ""
 
 
+def check_error(step, row, config):
+    if "protected_inputs" in step:
+        digest = config.get("protected_digests", {}).get(step["name"])
+        if not digest or row.get("protected_digest") != digest:
+            return "missing or stale protected verification evidence"
+    if "inventory" in step:
+        return inventory_error(step["inventory"], row.get("inventory"))
+    return ""
+
+
 def report(value, config, result, *, current):
     checks = {step["name"]: step for step in config["steps"] if not step.get("optional")}
     rows = {step["name"]: step for step in result.get("steps", [])}
@@ -109,8 +119,8 @@ def report(value, config, result, *, current):
         elif name in checks and row and row["status"] == "fail":
             status, reason = "rejected", "check failed"
         elif name in checks and row and row["status"] == "pass" and row["exit_code"] == 0:
-            reason = ""
-            if entry.get("tests") or entry.get("subtests") or "inventory" in row:
+            reason = check_error(checks[name], row, config)
+            if not reason and (entry.get("tests") or entry.get("subtests") or "inventory" in row):
                 reason = inventory_error(entry, row.get("inventory"))
             if not reason:
                 status = "verified"
@@ -122,7 +132,8 @@ def report(value, config, result, *, current):
 
 
 def require(report, position=None):
+    positions = position if isinstance(position, (list, tuple)) else (position,)
     for entry in report["criteria"]:
         if (entry["critical"] and entry["status"] != "verified"
-                and (position is None or entry["item"] in (None, position))):
+                and (position is None or entry["item"] is None or entry["item"] in positions)):
             raise ValueError(f"critical acceptance criterion {entry['id']} is {entry['status']}")

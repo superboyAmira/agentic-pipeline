@@ -2,7 +2,8 @@
 import json
 import time
 
-from . import lifecycle as life, t3, usage
+from . import batch, lifecycle as life, reviews, t3, usage
+from .registry import active_slots
 
 _DIMENSIONS = dict(total="max_tokens", input="max_input_tokens", output="max_output_tokens",
                    uncached_input="max_uncached_input_tokens")
@@ -28,14 +29,18 @@ def token_blocker(remaining):
     return "exhausted" if remaining <= 0 else None
 
 
-def limits(db, row):
+def _allowance(db, row):
     values = life.budget_limits(row["details"]["budgets"])
     count, started = db.execute("""SELECT count(a.id),t.created_at FROM tasks t
                                    LEFT JOIN agents a ON a.task_id=t.id WHERE t.id=?""",
                                 (row["task_id"],)).fetchone()
     if not available(values["max_agents"] - count, time_left(started, values["max_seconds"], time.time())):
         raise ValueError("task dispatch budget exhausted")
-    return values
+    return values, values["max_agents"] - count
+
+
+def limits(db, row):
+    return _allowance(db, row)[0]
 
 
 def _amounts(inputs, outputs, cached):
@@ -52,18 +57,20 @@ def _amounts(inputs, outputs, cached):
 def _measurements(db, task_id, source):
     """Overlay the rows a refresh would replace, without modifying the registry."""
     replaced = set()
+    parent = dict(model=t3._ASTRA[1], provider=t3._ASTRA[0], details=None)
     for job, run_id, metrics in usage.changes(db, task_id, source):
         agent_id = job["id"] if job is not None else None
         replaced.add((run_id, agent_id))
-        yield run_id, agent_id, job["model"] if job is not None else t3._ASTRA[1], metrics
-    for row in db.execute("""SELECT u.*,a.model FROM usage u LEFT JOIN agents a
+        yield run_id, agent_id, job if job is not None else parent, metrics
+    for row in db.execute("""SELECT u.*,a.model,a.provider,a.details AS agent_details FROM usage u LEFT JOIN agents a
                              ON a.id=u.agent_id AND a.task_id=u.task_id
                              WHERE u.task_id=?""", (task_id,)):
         if (row["run_id"], row["agent_id"]) in replaced:
             continue
-        expected = t3._ASTRA[1] if row["agent_id"] is None else row["model"]
+        job = parent if row["agent_id"] is None else dict(
+            model=row["model"], provider=row["provider"], details=row["agent_details"])
         metrics = dict(json.loads(row["details"]), inputTokens=row["input_tokens"], outputTokens=row["output_tokens"])
-        yield row["run_id"], row["agent_id"], expected, metrics
+        yield row["run_id"], row["agent_id"], job, metrics
 
 
 def balance(db, task_id, *, source=None):
@@ -87,9 +94,10 @@ def balance(db, task_id, *, source=None):
 
     agents = {}
     parents = set()
-    for run_id, key, expected, details in _measurements(db, task_id, source):
-        amounts = _amounts(details.get("inputTokens"), details.get("outputTokens"), details.get("cachedInputTokens"))
-        if details.get("conflict") or usage.route_mismatch(expected, details):
+    for run_id, key, job, metrics in _measurements(db, task_id, source):
+        amounts = _amounts(metrics.get("inputTokens"), metrics.get("outputTokens"), metrics.get("cachedInputTokens"))
+        if metrics.get("conflict") or usage.route_mismatch(
+                job["model"], metrics, provider=job["provider"], details=job["details"]):
             amounts = {}
         if key is None:
             parents.add(run_id)
@@ -119,6 +127,10 @@ def balance(db, task_id, *, source=None):
 
 def reserve(db, task_id, estimate):
     """An omitted estimate exclusively reserves the remaining hard allowance."""
+    return _estimate(balance(db, task_id), estimate)
+
+
+def _estimate(entries, estimate):
     if estimate is not None and (not isinstance(estimate, dict) or not estimate
             or estimate.keys() - {"inputTokens", "outputTokens", "cachedInputTokens"}
             or any(type(v) is not int or not 0 <= v < 2**63 for v in estimate.values())
@@ -127,7 +139,7 @@ def reserve(db, task_id, estimate):
     values = estimate or {}
     amounts = _amounts(values.get("inputTokens"), values.get("outputTokens"),
                        values.get("cachedInputTokens", 0))
-    for name, entry in balance(db, task_id).items():
+    for name, entry in entries.items():
         if entry["limit"] is None:
             continue
         left = entry["remaining"]
@@ -139,6 +151,21 @@ def reserve(db, task_id, estimate):
         if blocker or not amounts[name] or amounts[name] > left:
             raise ValueError(f"{name} budget exhausted or missing estimate")
     return amounts
+
+
+def group_capacity(db, row, estimate=None, *, source=None):
+    """Preview identical per-member estimates against one metering snapshot."""
+    values, agents = _allowance(db, row)
+    task_id = row["task_id"]
+    parallel = values["max_parallel"] - len(active_slots(db, task_id))
+    if not available(parallel):
+        raise ValueError("parallel budget exhausted")
+    entries = balance(db, task_id, source=source)
+    reservation = _estimate(entries, estimate)
+    remaining = {k: v["remaining"] for k, v in entries.items() if v["limit"] is not None}
+    capacity = min(batch.MAX_WRITERS, agents, parallel, *(left // reservation[k] for k, left in remaining.items()))
+    return dict(capacity=capacity, agents=agents, parallel=parallel, remaining=remaining,
+                limits=values, reservation=reservation)
 
 
 def progress(metrics, *, unchanged_writer=False):
@@ -157,7 +184,8 @@ def progress(metrics, *, unchanged_writer=False):
 def backoff(db, step_id, role, item_id, details, retry_reason):
     """Scope retries to the work item (including fixer switches), or role/lens."""
     history = []
-    for job in db.execute("""SELECT status,details FROM agents WHERE step_id=? AND work_item_id IS ?
+    excerpts = "excerpts" in details.get("review_packet_v1", {}).get("required", [])
+    for job in db.execute("""SELECT * FROM agents WHERE step_id=? AND work_item_id IS ?
                              AND (work_item_id IS NOT NULL OR role=?) ORDER BY rowid DESC""",
                           (step_id, item_id, role)):
         previous = json.loads(job["details"])
@@ -165,19 +193,21 @@ def backoff(db, step_id, role, item_id, details, retry_reason):
             continue
         if job["status"] in ("completed", "not_dispatched"):
             break
-        history.append(previous)
-        if len(history) == 2:
+        if history and any(history[0][1].get(k) != previous.get(k) for k in ("result", "problems", "before")):
+            break
+        history.append((job, previous))
+        if len(history) == 2 and not excerpts:
             break
     if not history:
         return
-    latest = history[0]
-    repeated = len(history) == 2 and all(latest.get(k) == history[1].get(k)
-                                          for k in ("result", "problems", "before"))
-    if repeated or latest.get("progress") in ("stop", "change_approach"):
+    latest = history[0][1]
+    if len(history) >= 2 or latest.get("progress") in ("stop", "change_approach"):
         changed = details["before"] != latest.get("before")
         if details["scope"] and isinstance(latest.get("before"), list):
             old, new = dict(latest["before"]), dict(details["before"])
             changed = any(old.get(path) != new.get(path) for path in details["scope"])
+        elif not changed and retry_reason and excerpts:
+            changed = reviews.adds_context(db, history, details)
         if not retry_reason or not changed:
             raise ValueError("repeated blocker requires a reason and new verified inputs")
         details["retry_reason"] = life._text(retry_reason)

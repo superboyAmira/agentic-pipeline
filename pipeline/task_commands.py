@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import stat
 
-from . import config, lifecycle as life, receipts, recovery, reviews, settings
+from . import analytics, config, lifecycle as life, receipts, recovery, reviews, settings
 from .artifacts import read_artifact, snapshot_changes, write_artifact
 from .privacy import redact, safe_json
 
@@ -40,14 +40,17 @@ def _routes_file(path):
     return profile
 
 
-def _new(registry, *, routes, routes_file, route_source, **options):
+def _new(registry, *, routes, routes_file, route_source, strategy, collective_acceptance,
+         require_isolation, **options):
     if routes_file is not None:
         if not route_source:
             raise ValueError("--routes-file requires --route-source")
         routes = dict(routes_file, approved=True, source=route_source)
     elif route_source is not None:
         raise ValueError("--route-source requires --routes-file")
-    return life.new(registry, routes=routes, **options)
+    execution = dict(strategy=strategy, collective_acceptance=collective_acceptance,
+                     require_isolation=require_isolation)
+    return life.new(registry, routes=routes, execution=execution, **options)
 
 
 def _config(registry, args):
@@ -181,10 +184,16 @@ def register(subparsers, *, discover=None):
     parser = command("new", _call(_new, "path", "goal", "owner", "mode", "base", "dependent",
                                   "integration", "resources", "allowed_resources", "constraints",
                                   "budgets", "restrictions", "acceptance", "review_policy", "plan", "items",
-                                  "routes", "routes_file", "route_source", "benchmark", *session_keys), task=False)
+                                  "routes", "routes_file", "route_source", "benchmark", "strategy",
+                                  "collective_acceptance", "require_isolation", *session_keys), task=False)
     parser.add_argument("path", type=Path)
     parser.add_argument("--goal", required=True)
     parser.add_argument("--mode", default="full")
+    parser.add_argument("--strategy", choices=("auto", "shared", "isolated", "sequential"), default="auto")
+    parser.add_argument("--collective-acceptance", action="store_true",
+                        help="Allow shared group acceptance without individual attribution")
+    parser.add_argument("--require-isolation", action="store_true",
+                        help="Require separate native checkouts for parallel writers")
     parser.add_argument("--review-policy", choices=reviews.POLICIES, default="strict")
     routes = parser.add_mutually_exclusive_group()
     routes.add_argument("--routes", type=_acceptance, help="Task-specific approval, source and role presets")
@@ -207,8 +216,9 @@ def register(subparsers, *, discover=None):
 
     parser = command("bind", _call(life.bind, *identity, "path"))
     parser.add_argument("path", type=Path)
-    parser = command("recovery", _call(recovery.bundle, "task_id", "job_offset"), ownership=None)
+    parser = command("recovery", _call(analytics.recovery_report, "task_id", "job_offset"), ownership=None)
     parser.add_argument("--job-offset", type=int, default=0)
+    parser.set_defaults(readonly=True)
     command("requirements", _call(life.requirements, "task_id"), ownership=None).set_defaults(readonly=True)
     _register_resume(subparsers, discover)
     parser = command("heartbeat", _call(life.heartbeat, *identity, "ttl"))

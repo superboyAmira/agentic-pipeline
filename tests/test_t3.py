@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from pipeline import batch, t3, usage
 
@@ -42,6 +43,27 @@ def custom_catalog():
 
 
 class Routing(unittest.TestCase):
+    def test_native_worktree_launch_and_exact_parent_checkout(self):
+        launch = t3.launch("implementer", "reserved", capabilities(), isolation="worktree")
+        self.assertEqual((launch["isolation"], launch["runtimeMode"]), ("worktree", "auto"))
+        for role, isolation in (("quality", "worktree"), ("fixer", "worktree"), ("implementer", "other")):
+            with self.subTest(role=role), self.assertRaises(ValueError):
+                t3.launch(role, "reserved", capabilities(), isolation=isolation)
+        parent = dict(threadId="parent", branch="bound", worktreePath="/work")
+        current = dict(branch="bound", path="/work", git_dir_id="linked", common_dir_id="main")
+        self.assertEqual(t3.parent_checkout(parent, None, "parent", current)["path"], "/work")
+        for bad in (dict(worktreePath=None), dict(branch="main"), dict(threadId="other"),
+                    dict(worktreePath="/different")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                t3.parent_checkout(dict(parent, **bad), None, "parent", current)
+
+    def test_native_termination_excludes_cancel_request_and_pending_work(self):
+        self.assertEqual(t3.terminal_result(settled("interrupted")), "failed")
+        for host in (settled("cancel_requested"), settled("running"), dict(settled(), hasPendingChildRuns=True),
+                     settled("interrupted", latestTerminalStatus="completed"), settled(pendingApproval={})):
+            with self.subTest(host=host), self.assertRaises(ValueError):
+                t3.terminal_result(host)
+
     def test_neon_high_execution_id_is_specific_to_the_native_route(self):
         target = dict(providerInstanceId="antigravity", model="gemini-4-neon",
                       options={"thought_level": "high"})
@@ -309,6 +331,25 @@ class Selection(Workspace):
             with self.assertRaises(ValueError):
                 self.numbers(plan)
 
+    def test_planned_validates_each_unfinished_scope_once_per_call(self):
+        first = task(1, "z").replace("Depends on:", "- Read: `src`\n- Resources: `db:Cache`\n"
+                                     "Parallel group: api\nDepends on:")
+        plan = first + task(2, "done", done=True) + task(3, "a", "1")
+        with patch.object(batch, "_file_block", wraps=batch._file_block) as parse:
+            result = batch.planned(self.root, plan, set())
+            self.assertEqual(parse.call_count, 2)
+        self.assertEqual(result, [
+            dict(number=1, files=["z"], reads=["src"], resources=["db:cache"], group="api",
+                 ready=True, parallel=True, boundary_before=False),
+            dict(number=3, files=["a"], reads=[], resources=[], group=None,
+                 ready=False, parallel=False, boundary_before=True),
+        ])
+        self.assertEqual([(s.number, files) for s, files in batch.unfinished(self.root, batch.sections(plan))],
+                         [(1, ["z"]), (3, ["a"])])
+        (self.root / "a").mkdir()
+        with self.assertRaisesRegex(ValueError, "Task 3 needs a valid Files block"):
+            batch.planned(self.root, plan, set())
+
     def test_conflicts_aliases_and_unclear_scopes(self):
         (self.root / "dir").mkdir()
         (self.root / "alias").symlink_to("dir")
@@ -321,6 +362,11 @@ class Selection(Workspace):
         self.assertEqual(self.numbers(task(1, "a").replace("Depends on: none", "") + task(2, "b")), [1])
 
     def test_serial_barriers_preserve_only_the_leading_file_block(self):
+        missing = task(1, "a").replace("**Files:**\n- Modify: `a`\n", "")
+        self.assertEqual(batch.select(self.root, missing + task(2, "b")),
+                         [dict(number=1, files=[], group=None)])
+        with self.assertRaisesRegex(ValueError, "Task 1 needs a valid Files block"):
+            batch.planned(self.root, missing, set())
         first = task(1, "a").replace("- Modify: `a`", "- Create / Modify: `a`, `b`\n- Test: `test`")
         for barrier in ("Constraints: serial", "Parallel group: none", "Unknown header"):
             plan = first.replace("Depends on:", barrier + "\nDepends on:") + task(2, "c")

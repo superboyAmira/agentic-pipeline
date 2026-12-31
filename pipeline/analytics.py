@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import time
 
-from . import budgets, evals, lifecycle, operations, recovery, t3, usage
+from . import budgets, evals, lifecycle, operations, recovery, settings, t3, usage
 from .artifacts import read_artifact
 from .privacy import REDACTED, redact
 
@@ -129,11 +129,32 @@ def _action(row):
     return "inspect"
 
 
+def execution(registry, task_id, *, inspected=None):
+    result = operations.execution_status(registry.db, task_id)
+    result["required_checks"] = None
+    if inspected is False:
+        return result
+    try:
+        config = (settings.checked_config(registry, lifecycle.state(registry.db, task_id))
+                  if inspected else settings.effective_config(registry, task_id))
+        result["required_checks"] = [s["name"] for s in config["steps"] if not s.get("optional")]
+    except (ValueError, OSError):
+        pass
+    return result
+
+
+def recovery_report(registry, task_id, job_offset=0):
+    result = recovery.bundle(registry, task_id, job_offset=job_offset)
+    result["execution"] = recovery._bounded(execution(registry, task_id, inspected="fingerprint" in result))
+    return result
+
+
 def status(registry, task_id):
     row = tasks(registry, task_id=task_id)[0]
     if row["status"] not in _TERMINAL:
-        row.update(recovery.bundle(registry, task_id))
+        row.update(recovery_report(registry, task_id))
     else:
+        row["execution"] = operations.execution_status(registry.db, task_id)
         row["next_action"] = None
         if row["status"] == "abandoned":
             row["stop"] = dict(registry.db.execute("""SELECT json_extract(details,'$.reason') reason
@@ -228,11 +249,14 @@ def _agents(registry, task_id, source, advisory):
         FROM agents a LEFT JOIN work_items w ON w.task_id=a.task_id AND w.id=a.work_item_id
         WHERE (? IS NULL OR a.task_id=?) ORDER BY a.rowid""", task_id, task_id)
     measurements = defaultdict(list)
+    records = operations.settlements(db, task_id)
     for item in _rows(db, """SELECT *,json_extract(details,'$.cachedInputTokens') cached_tokens FROM usage
                               WHERE agent_id IS NOT NULL AND (? IS NULL OR task_id=?)""", task_id, task_id):
         measurements[item["agent_id"]].append(item)
     for row in rows:
         details = json.loads(row.pop("details"))
+        row.update(group_id=details.get("execution_group_v1"), timing=operations.native_timing(row, details, records),
+                   stopping=bool(details.get("review_permission_v1") or details.get("cancel_requested_v1")))
         observed = details.get("observed") or details.get("running_route") or {}
         if not isinstance(observed, dict):
             observed = {}
@@ -262,7 +286,8 @@ def _agents(registry, task_id, source, advisory):
         row["usage_models"] = metrics.get("usageModels", [])
         row.update(reservation=details.get("reservation_v1"), progress=details.get("progress"))
         if source and not advisory and row["status"] in ("completed", "failed", "cancelled", "stopped"):
-            metrics = usage.measure_child(dict(row, model=row["requested_model"]), source, metrics)
+            job = dict(row, model=row["requested_model"], provider=row["requested_provider"], details=details)
+            metrics = usage.measure_child(job, source, metrics)
             _apply(row, metrics)
         if advisory:
             # Explicit reports retain the legacy advisory overlay. Never use it for quotas.

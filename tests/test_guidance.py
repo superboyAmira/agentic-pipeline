@@ -10,8 +10,9 @@ import unittest
 from unittest.mock import patch
 
 from pipeline import budgets, cli, dispatch, guidance, lifecycle as life, t3, verification
+from tests.legacy_execution import start_legacy
 from tests.test_dispatch import PipelineFixture
-from tests.test_t3 import capabilities, task
+from tests.test_t3 import capabilities, settled, task
 
 
 class ContextTests(unittest.TestCase):
@@ -33,8 +34,52 @@ class ContextTests(unittest.TestCase):
 
 
 class GuidanceTests(PipelineFixture):
-    def settled_nonprefix(self):
-        self.run_task("from-plan", plan=task(1, "source")+task(2, "two")+task(3, "three"))
+    def test_review_permission_requires_cancel_ack_and_native_termination(self):
+        self.run_task("review-only")
+        self.file.write_text("private review target")
+        self.invoke(verification.verify)
+        self.begin("5")
+        self.invoke(verification.review_index)
+        hint = self.query()
+        self.assertEqual(hint["brief"]["review_packet_v1"]["tools"], [])
+        self.assertNotIn("private review target", json.dumps(hint))
+        for status in ("cancelled", "completed"):
+            job = self.reserve("testing")
+            request_id = job["request_id"]
+            ids = dict(taskId=status, childThreadId="child-" + status, childRunId="run-" + status,
+                       clientRequestId=request_id)
+            self.report(job, "running", ids, structured=True, summary=None)
+            waiting = dict(ids, status="waiting", pendingApproval={"command": "git diff NEVER_STORE"})
+            for _ in range(2):
+                event = self.invoke(dispatch.record, request_id=request_id, host=waiting)
+                self.assertEqual(event["next_action"], "task_cancel")
+                self.assertEqual(self.query()["next_action"], "task_cancel")
+            self.assertNotIn("NEVER_STORE", "\n".join(self.db.iterdump()))
+            self.assertEqual(self.db.execute("SELECT count(*) FROM events WHERE kind='review_permission_v1'"
+                                             " AND json_extract(details,'$.request_id')=?", (request_id,)).fetchone()[0], 1)
+            self.invoke(dispatch.record, request_id=request_id, host=dict(taskId=status, status="cancel_requested"))
+            self.assertEqual(self.query()["next_action"], "reconcile")
+            self.assertEqual(len(dispatch.outstanding(self.db, self.task)), 1)
+            with self.assertRaisesRegex(ValueError, "unsettled"):
+                self.invoke(dispatch.record, request_id=request_id, host=settled(status, **ids, hasPendingApproval=True))
+            target = job["launch"]["target"]
+            result = self.invoke(dispatch.record, request_id=request_id, host=settled(status, **ids),
+                                 observed=dict(target, executedModel=target["model"]), metrics={"inputTokens": 7},
+                                 summary=json.dumps(dict(json.loads(job["launch"]["task"])["reply"], summary="OK")))
+            self.assertNotIn("reviewer_v1", result)
+            if status == "completed":
+                self.assertEqual(result["status"], "partial")
+                self.assertIn("incomplete_review", self.query()["coverage"])
+                self.discard(job)
+            else:
+                self.assertEqual(result["status"], "cancelled")
+                self.assertIn("disposition", result)
+            self.assertFalse(dispatch.outstanding(self.db, self.task))
+            self.assertEqual(self.query()["coverage"]["reviewed"], [])
+        self.assertEqual(self.db.execute("SELECT sum(input_tokens) FROM usage").fetchone()[0], 14)
+
+    def settled_legacy_nonprefix(self):
+        start_legacy(self, "from-plan", plan=task(1, "source")+task(2, "two")+task(3, "three"))
         self.decision("plan")
         self.begin("4")
         first, second, third = [i["item_id"] for i in dispatch.ready(self.registry, self.task)]
@@ -49,7 +94,7 @@ class GuidanceTests(PipelineFixture):
         return first, second, third
 
     def test_settled_nonprefix_parallel_members_are_accepted_before_first_pending_item(self):
-        first, second, third = self.settled_nonprefix()
+        first, second, third = self.settled_legacy_nonprefix()
         for item in (second, third):
             hint = self.query()
             self.assertEqual((hint["next_action"], hint["item_id"]), ("accept", item))
@@ -59,27 +104,45 @@ class GuidanceTests(PipelineFixture):
         self.assertEqual(self.query()["brief"]["item_id"], first)
         self.assertEqual(self.reserve(item=first)["item_id"], first)
 
-    def test_discarded_parallel_fix_recommends_reservable_fixer_with_shared_retry_count(self):
-        _, second, third = self.settled_nonprefix()
+    def test_discarded_legacy_parallel_fix_after_peer_acceptance(self):
+        _, second, third = self.settled_legacy_nonprefix()
         self.invoke(verification.accept, item_id=second, reason="checked")
-        fix = self.reserve("fixer", third)
+        self.check_discarded_fix(third, self.report)
+
+    def test_discarded_parallel_fix_recommends_reservable_fixer_with_shared_retry_count(self):
+        self.run_task("from-plan", plan=task(1, "two") + task(2, "three"))
+        self.decision("plan")
+        self.begin("4")
+        first, second = self.launch_group(attributed=True)
+        for job, path in ((first, "two"), (second, "three")):
+            (self.root / path).write_text("new")
+            self.assertEqual(self.finish_writer(job, changedFiles=[path])["status"], "completed")
+        self.assertEqual(self.query()["next_action"], "verify")
+        self.assertTrue(self.invoke(verification.verify)["green"])
+        self.assertEqual(self.query()["next_action"], "accept-group")
+        self.check_discarded_fix(second["item_id"], self.finish_writer)
+        with self.assertRaisesRegex(ValueError, "parallel batch"):
+            dispatch.preview_group(self.registry, self.task, capabilities=capabilities(), host_workspace=self.root)
+
+    def check_discarded_fix(self, item, finish):
+        fix = self.reserve("fixer", item)
         (self.root / "three").write_text("partial repair")
-        self.report(fix, "partial")
+        finish(fix, "partial")
         self.discard(fix)
         with self.assertRaisesRegex(ValueError, "parallel batch"):
-            self.reserve(item=third)
+            self.reserve(item=item)
         hint = self.query()
         self.assertEqual(hint["next_action"], "dispatch")
         brief = hint["brief"]
-        self.assertEqual((brief["role"], brief["item_id"], brief["files"]), ("fixer", third, ["three"]))
+        self.assertEqual((brief["role"], brief["item_id"], brief["files"]), ("fixer", item, ["three"]))
         self.assertEqual((hint["remaining"]["retries"], brief["attempt"]), (1, 3))
         job = self.reserve(brief["role"], brief["item_id"], brief["files"])
         self.assertEqual(job["attempt"], 3)
-        self.report(job, "partial")
+        finish(job, "partial")
         self.discard(job)
         self.assertEqual(self.query()["next_action"], "checkpoint_budget_exhausted")
         with self.assertRaisesRegex(ValueError, "retry budget"):
-            self.reserve("fixer", third)
+            self.reserve("fixer", item)
 
     def query(self, *args):
         parser = cli.parser()
@@ -164,20 +227,29 @@ finally:
         self.assertEqual(closed, self.inventory())
 
     def test_safe_action_stops_before_takeover_or_replaying_accepted_work(self):
-        self.run_task("from-plan", plan=task(1, "source")+task(2, "next.py"), budgets={"max_agents": 2})
+        self.run_task("from-plan", plan=task(1, "source")+task(2, "next.py"), budgets={"max_agents": 2},
+                      execution={"strategy": "sequential"})
         self.assertEqual(self.query()["next_action"], "approve_current_plan")
         self.decision("plan")
         self.begin("4")
-        first = self.query()["brief"]
-        job = self.reserve(item=first["item_id"])
+        hint = self.query()
+        self.assertEqual(hint["next_action"], "preview-group")
+        first = hint["brief"]
+        self.assertEqual(first["command"], "preview-group")
+        with self.assertRaisesRegex(ValueError, "sequential policy requires group reservation"):
+            self.reserve(item=first["item_id"])
+        job, = self.launch_group()
+        self.assertEqual(job["item_id"], first["item_id"])
         self.assertEqual(self.query()["request_id"], job["request_id"])
         self.file.write_text("changed")
-        self.report(job)
+        self.assertEqual(self.finish_writer(job)["status"], "completed")
         self.assertEqual(self.query()["next_action"], "verify")
         self.invoke(verification.verify)
-        self.assertEqual(self.query()["next_action"], "accept")
-        self.invoke(verification.accept, item_id=job["item_id"], reason="ok")
+        hint = self.query()
+        self.assertEqual((hint["next_action"], hint["group_id"]), ("accept-group", job["execution_group_v1"]))
+        self.invoke(verification.accept_group, group_id=hint["group_id"], reason="ok")
         result = self.query()
+        self.assertEqual(result["next_action"], "preview-group")
         self.assertEqual(result["remaining"]["agents"], 1)
         self.assertEqual(result["brief"]["files"], ["next.py"])
         self.assertNotIn(first["item_id"], json.dumps(result))
@@ -201,29 +273,61 @@ finally:
         self.decision("plan")
         self.begin("4")
 
+    def test_interrupted_writer_releases_slot_before_change_disposition(self):
+        self.run_task("from-plan", plan=task(1, "source") + task(2, "two"), budgets={"max_parallel": 3})
+        self.decision("plan")
+        self.begin("4")
+        other = dispatch.ready(self.registry, self.task)[1]["item_id"]
+        job, = self.launch_group()
+        request = job["request_id"]
+        ids = self.writer_ids(job)
+        self.invoke(dispatch.record, request_id=request, host=dict(taskId=ids["taskId"], status="cancel_requested"))
+        waiting = self.query()
+        self.assertEqual((waiting["remaining"]["parallel"], waiting["next_action"]), (2, "reconcile"))
+
+        self.file.write_text("partial\n")
+        target = job["launch"]["target"]
+        self.invoke(dispatch.record, request_id=request, host=settled("interrupted", **ids, changedFiles=["source"]),
+                    observed=dict(target, executedModel=target["model"]), settle=True)
+        blocked = self.query()
+        self.assertEqual((blocked["remaining"]["parallel"], blocked["next_action"]), (3, "discard"))
+        self.assertEqual(blocked["execution"]["unresolved_changes"], [request])
+        self.assertIsNone(blocked["brief"])
+        with self.assertRaisesRegex(ValueError, "disposition required"):
+            self.reserve(item=other)
+        with self.assertRaisesRegex(ValueError, "reconcile outstanding"):
+            dispatch.preview_group(self.registry, self.task, capabilities=capabilities(), host_workspace=self.root)
+
+        self.discard(job)
+        ready = self.query()
+        self.assertEqual((ready["remaining"]["parallel"], ready["next_action"]), (3, "preview-group"))
+        self.assertEqual(ready["execution"]["unresolved_changes"], [])
+        self.assertEqual(self.file.read_text(), "partial\n")
+
     def assert_blocked(self, error, action="checkpoint_budget_exhausted"):
         result = self.query()
         self.assertEqual(result["next_action"], action)
         self.assertIsNone(result["brief"])
         with self.assertRaisesRegex(ValueError, error):
-            self.reserve()
+            dispatch.preview_group(self.registry, self.task, capabilities=capabilities(), host_workspace=self.root)
 
     def test_retry_bound_and_backoff_match_writer_reservations(self):
         self.start_writer(max_retries=2)
         for attempt in (1, 2):
             hint = self.query()
+            self.assertEqual(hint["next_action"], "preview-group")
             self.assertEqual(hint["brief"]["attempt"], attempt)
-            job = self.reserve()
+            job, = self.launch_group()
             self.assertEqual(job["attempt"], attempt)
-            self.report(job, "failed")
+            self.finish_writer(job, "failed")
             self.discard(job)
         self.assert_blocked("repeated blocker", "inspect_retry_inputs")
 
     def test_zero_retries_still_permits_first_writer(self):
         self.start_writer(max_retries=0)
         self.assertEqual(self.query()["brief"]["attempt"], 1)
-        job = self.reserve()
-        self.report(job, "failed")
+        job, = self.launch_group()
+        self.finish_writer(job, "failed")
         self.discard(job)
         self.assert_blocked("retry budget")
 
@@ -235,9 +339,10 @@ finally:
         self.assert_blocked("total budget exhausted")
         self.db.execute("UPDATE usage SET input_tokens=2")
         hint = self.query()
-        self.assertEqual(hint["next_action"], "dispatch")
+        self.assertEqual(hint["next_action"], "preview-group")
         self.assertEqual(hint["remaining"]["usage"]["total"], 1)
-        self.assertEqual(self.reserve()["reservation"]["total"], 1)
+        job, = self.launch_group()
+        self.assertEqual(job["reservation"]["total"], 1)
 
     def test_live_parent_and_child_share_one_read_only_balance_with_diagnostics(self):
         self.start_writer(max_input_tokens=10)
@@ -260,14 +365,15 @@ finally:
 
             add("parent", "first", 0)
             self.assertEqual(self.query()["remaining"]["usage"]["input"], 10)
-            job = self.reserve()
-            add("child", "one", 5)
-            self.report(job, "failed", host=dict(taskId="native", childThreadId="child"))
+            job, = self.launch_group()
+            child = self.writer_ids(job)["childThreadId"]
+            add(child, "one", 5)
+            self.finish_writer(job, "failed")
             self.discard(job)
             self.assertEqual(self.query()["remaining"]["usage"]["input"], 5)
             add("parent", "late", 2)
             self.assertEqual(self.query()["remaining"]["usage"]["input"], 3)
-            add("child", "two", 3)
+            add(child, "two", 3)
             before = self.inventory()
             with patch.object(budgets, "balance", wraps=budgets.balance) as balance, patch.object(
                     guidance._View, "_other_registries", side_effect=AssertionError("foreign profile")):

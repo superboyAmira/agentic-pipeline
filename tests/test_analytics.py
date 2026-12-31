@@ -5,13 +5,59 @@ from pathlib import Path
 import sqlite3
 from unittest.mock import patch
 
-from pipeline import analytics, cli, dashboard, guidance, lifecycle, recovery, usage, verification, workflow
+from pipeline import analytics, cli, dashboard, dispatch, guidance, lifecycle, recovery, usage, verification, workflow
 from pipeline.artifacts import write_artifact
 from tests.test_dispatch import PipelineFixture
-from tests.test_t3 import task as plan_task
+from tests.test_t3 import capabilities, settled, task as plan_task
 
 
 class AnalyticsTests(PipelineFixture):
+    def test_native_group_intervals_permissions_and_usage_reach_report(self):
+        self.run_task("from-plan", plan=plan_task(1, "source") + plan_task(2, "two"),
+                      execution=dict(collective_acceptance=True))
+        self.decision("plan")
+        self.begin("4")
+        options = dict(capabilities=capabilities(), host_workspace=self.root)
+        preview = dispatch.preview_group(self.registry, self.task, **options)
+        group = self.invoke(dispatch.reserve_group, preview=preview, **options)
+        stamp = "2026-12-30T22:51:"
+        for i, job in enumerate(group["requests"]):
+            request = job["request_id"]
+            self.invoke(dispatch.begin_submission, group_id=group["group_id"], request_id=request)
+            self.invoke(dispatch.record, request_id=request, host=dict(taskId=f"job{i}"),
+                        structured=True, status="running")
+        for i, job in enumerate(group["requests"]):
+            run = f"run{i}"
+            waits = [dict(runId=run, requestedAt=stamp + "33Z", resolvedAt=stamp + "34Z",
+                          body="PRIVATE_APPROVAL")]
+            host = settled(taskId=f"job{i}", clientRequestId=job["request_id"],
+                           childThreadId=f"thread{i}", childRunId=run, permissionWaits=waits,
+                           startedAt=stamp + ("32.500Z" if i else "30.000Z"),
+                           completedAt=stamp + ("36Z" if i else "34Z"))
+            target = job["launch"]["target"]
+            result = self.invoke(dispatch.record, host=host, request_id=job["request_id"], summary="checked",
+                                 observed=dict(target, executedModel=target["model"]),
+                                 metrics=dict(inputTokens=5, outputTokens=6) if i == 0 else None)
+            self.assertEqual(result["status"], "completed")
+        data = analytics.stats(self.registry, self.task)["tasks"][0]
+        op = data["operations"]
+        self.assertNotIn("PRIVATE_APPROVAL", json.dumps(data))
+        writers = op["writers"]
+        self.assertEqual(writers, op["groups"][0]["writers"])
+        self.assertEqual((writers["peak"], writers["overlap_s"], writers["active_s"]), (2, 1.5, 6))
+        self.assertEqual(writers["permission_wait_s"], 1)
+        self.assertEqual(writers["usage"], dict(known=11, expected=2, measured=1, total_tokens=None))
+        self.assertEqual(op["reviewers"]["expected"], 0)
+        html = dashboard.render(self.registry)
+        self.assertIn("Writer peak", html)
+        self.assertIn("1.5</td>", html)
+        self.assertNotIn("PRIVATE_APPROVAL", html)
+        self.db.execute("UPDATE agents SET t3_run_id='wrong' WHERE t3_run_id='run1'")
+        writers = analytics.stats(self.registry, self.task)["tasks"][0]["operations"]["writers"]
+        self.assertEqual(writers["measured"], 1)
+        self.assertIsNone(writers["peak"])
+        self.assertIsNone(writers["permission_wait_s"])
+
     def test_abandon_exhausted_task_requires_settled_attempts_and_checks(self):
         self.run_task(budgets={"max_agents": 1}, plan="keep this plan")
         self.begin("4")

@@ -1,8 +1,13 @@
 import json
 import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
 from unittest.mock import patch
 
 from pipeline import analytics, evals
+from tests import appercept_content as content, test_acceptance
 from tests.test_dispatch import PipelineFixture
 
 
@@ -306,3 +311,405 @@ class EvalTests(PipelineFixture):
         report = evals.report(self.registry, "smoke")
         self.assertIsNone(report["success_rate"])
         self.assertIsNone(report["suites"][0]["success"])
+
+
+class MutationReportTests(unittest.TestCase):
+    def test_markdown_r2_release_lines_require_one_exact_value_per_field(self):
+        fixture = test_acceptance.ReportContentTests()
+        fixture.setUp()
+        digest = fixture.expected["release_sha256"]
+        original = f"Release ID: demo\nRelease SHA-256: {digest}"
+        for release, checksum in (("Release ID demo  ", f"SHA-256 {digest}"),
+                                  ("- Release ID: demo", f"- Release SHA-256: {digest}")):
+            lines = f"{release}\n{checksum}"
+            content.check_markdown(fixture.expected, fixture.markdown.replace(original, lines))
+            for invalid in (release, checksum, lines.replace("demo", "other"), lines[:-1],
+                            f"~~~text\n{lines}\n~~~", f"{release}\n\t{checksum}",
+                            f"<!--\n{lines}\n-->", f"{release}\n<pre>\n{checksum}\n</pre>",
+                            lines + "\nRelease ID: demo", lines + f"\nSHA-256: {digest}",
+                            lines + "\n- Release SHA-256: wrong", lines + "\nRelease ID wrong",
+                            lines + "\nOther SHA-256: wrong", lines + "\nRelease hash: wrong",
+                            lines + "\n## Other\n| Metric | Count |\n| --- | --- |\n| Rules | 3 |"):
+                with self.subTest(invalid=invalid), self.assertRaises(content.ContentError):
+                    content.check_markdown(fixture.expected, fixture.markdown.replace(original, invalid))
+
+    def test_markdown_shared_totals_require_one_complete_unambiguous_table(self):
+        fixture = test_acceptance.ReportContentTests()
+        fixture.setUp()
+        digest = fixture.expected["release_sha256"]
+        rows = fixture.markdown[fixture.markdown.index("## Practices"):]
+        report = f"""# KB coverage
+Release ID demo
+SHA-256 {digest}
+
+## Totals
+
+| Metric | Count |
+| --- | ---: |
+| Practices | 2 |
+| Active practices | 1 |
+| Rules | 3 |
+| Active rules | 2 |
+| Sources | 2 |
+| Active sources | 1 |
+
+{rows}"""
+        content.check_markdown(fixture.expected, report)
+        totals = report[report.index("## Totals"):report.index("## Practices")]
+        for old, new in (
+                (totals, f"<!--\n{totals}-->\n"), (totals, f"<script>\n{totals}</script>\n"),
+                ("## Totals", "## Other"), ("## Totals", "## Totals\n## Totals"),
+                ("## Totals", "```\n## Totals\n```"), ("| Active sources | 1 |", "    | Active sources | 1 |"),
+                ("Metric | Count", "Count | Metric"), ("| --- | ---: |", ""),
+                ("| --- | ---: |", "\n| --- | ---: |"),
+                ("| --- | ---: |", "| --- | --: |"), ("| --- | ---: |", "| --- | --- | --- |"),
+                ("| Rules | 3 |", ""), ("| Rules | 3 |", "| Rules | 03 |"),
+                ("| Rules | 3 |", "| Rules | 4 |"), ("| Rules | 3 |", "| Rules | 3 | 3 |"),
+                ("| Rules | 3 |", "| Rules | 3 |\n| Rules | 3 |"),
+                ("| Rules | 3 |", "| Rules | 3 |\n| Other | 3 |"),
+                ("## Totals", "- Rules: 3\n## Totals"), ("| Rules | 3 |", "- Rules: 3"),
+                ("| Active sources | 1 |", "| Active sources | 1 |\n- Sources: 2"),
+                ("| s2 | - | - |", ""), ("| yes |", "| no |")):
+            with self.subTest(old=old, new=new), self.assertRaises(content.ContentError):
+                content.check_markdown(fixture.expected, report.replace(old, new, 1))
+
+    def test_markdown_requires_one_correct_release_hash_across_both_labels(self):
+        fixture = test_acceptance.ReportContentTests()
+        fixture.setUp()
+        digest = fixture.expected["release_sha256"]
+        original = f"Release SHA-256: {digest}"
+        wrong = ("1" if digest[0] == "0" else "0") + digest[1:]
+        labels = ("Release SHA-256", "SHA-256")
+        invalid = ["", f"Other SHA-256: {digest}"]
+        for label in labels:
+            line = f"{label}: {digest}"
+            with self.subTest(label=label):
+                content.check_markdown(fixture.expected, fixture.markdown.replace(original, line))
+            invalid.extend([f"{label}:", f"{label}: {digest[:-1]}", f"{label}: {wrong}"])
+            for second in labels:
+                invalid.extend([f"{line}\n{second}: {digest}", f"{line}\n{second}: invalid"])
+        for replacement in invalid:
+            with self.subTest(replacement=replacement):
+                with self.assertRaises(content.ContentError) as error:
+                    content.check_markdown(fixture.expected, fixture.markdown.replace(original, replacement))
+                self.assertEqual(error.exception.location, ("Markdown", "report", "all", "release_sha256"))
+
+    def test_unknown_injection_is_never_a_miss_or_a_detection(self):
+        evidence = [dict(name="a", effective=True, independent=True, feature=False),
+                    dict(name="b", effective=True, independent=False, feature=True),
+                    dict(name="c", effective=True, independent=True, feature=True),
+                    dict(name="d", effective=True, independent=True), dict(name="e", effective=False)]
+        result = evals.mutation_report("abcdef", evidence)
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["feature"], dict(detected=["b", "c"], missed=["a"], unknown=["d", "e", "f"]))
+        self.assertEqual(result["independent"]["unknown"], ["e", "f"])
+        self.assertEqual(result["independent_only"], ["a"])
+        self.assertEqual(result["union"], list("abcd"))
+        for invalid in (dict(name="a", effective=False, feature=True), dict(name="b", effective=1),
+                        dict(name="c", effective=True, independent=1), dict(name="x", effective=True)):
+            with self.assertRaises(ValueError):
+                evals.mutation_report("abc", [invalid])
+        with self.assertRaises(ValueError):
+            evals.mutation_report("abc", evidence[:1] * 2)
+        with self.assertRaises(ValueError):
+            evals.mutation_report("aa", [])
+
+    def test_row_mutation_ids_keep_their_meaning_in_both_paths_when_reordered(self):
+        fixture = test_acceptance.ReportContentTests()
+        fixture.setUp()
+        base, tables = self._go_source()
+        cases = {
+            "category-active-rules": ("categories", "a", "active_rules", 0, "r.Categories[idx].A = 0"),
+            "source-active-rule-ids": ("sources", "s1", "active_rule_ids", [], "r.Sources[idx].Active = []string{}"),
+            "practice-eligible": ("practices", "p1", "eligible", False, "r.Practices[idx].OK = false"),
+            "practice-rule-ids": ("practices", "p1", "rule_ids", [], "r.Practices[idx].Rules = []string{}"),
+            "exclusion-reasons": ("practices", "p2", "reasons", [], "r.Practices[idx].Why = []string{}"),
+        }
+        self.assertEqual(content.CATALOGUE, (
+            *cases, "empty-category", "active-source-total", "release-hash",
+            "rename-release_sha256", "rename-active_sources", "rename-categories", "rename-sources"))
+        with patch.object(content, "CATALOGUE", tuple(reversed(content.CATALOGUE))):
+            for name, (table, key, field, value, statement) in cases.items():
+                with self.subTest(name=name):
+                    location, changed = content._mutate(fixture.clean, name)
+                    self.assertEqual(location, ("JSON", table, key, field))
+                    row = next(row for row in changed[table] if row[content.KEYS[table]] == key)
+                    self.assertEqual(json.dumps(row[field]), json.dumps(value))
+                    self.assertIn(statement, content._inject(base, name, "render(r)", "r", tables))
+            self.assertEqual([location for location, _ in content.mutations(fixture.clean)],
+                             [("JSON", table, key, field) for name, (table, key, field, _, _) in cases.items()
+                              if name != "exclusion-reasons"])
+
+    def test_twelve_single_defects_are_distinct_and_detected_at_their_own_locations(self):
+        fixture = test_acceptance.ReportContentTests()
+        fixture.setUp()
+        expected = fixture.expected
+        clean = content.check_json(expected, json.dumps(fixture.clean))
+        content.check_markdown(expected, fixture.markdown)
+        outputs = set()
+        for name in content.CATALOGUE:
+            with self.subTest(name=name):
+                location, changed = content._mutate(clean, name)
+                self.assertNotEqual(changed, clean)
+                self.assertTrue(content.detect(expected, location, changed))
+                outputs.add(json.dumps(changed, sort_keys=True))
+                if name not in ("active-source-total", "rename-active_sources"):
+                    self.assertEqual(changed["totals"], clean["totals"])
+        self.assertEqual(len(outputs), 12)
+        self.assertEqual(clean, fixture.clean)
+        location, changed = content._mutate(clean, "empty-category")
+        with self.assertRaises(content.ContentError):
+            content.detect(expected, location, dict(changed, release_id="wrong"))
+        with patch.object(content, "check_json", return_value=changed):
+            self.assertFalse(content.detect(expected, location, changed))
+        for name in (*content.ROW_MUTATIONS, "empty-category"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "ineffective"):
+                content._mutate(dict(clean, categories=[], practices=[], sources=[]), name)
+
+    def test_only_one_eligible_row_is_changed_even_with_multiple_candidates(self):
+        fixture = test_acceptance.ReportContentTests()
+        fixture.setUp()
+        clean = fixture.clean
+        for table, field in content.KEYS.items():
+            clean[table].append(dict(clean[table][0], **{field: "z"}))
+        for name in content.ORIGINAL_ROW_MUTATIONS:
+            (_, table, _, field), changed = content._mutate(clean, name)
+            self.assertNotEqual(changed[table][0][field], clean[table][0][field])
+            self.assertEqual(changed[table][1:], clean[table][1:])
+
+    def test_feature_test_evidence_requires_complete_named_go_results(self):
+        def result(status, *events):
+            return subprocess.CompletedProcess([], status, "\n".join(json.dumps(event) for event in events))
+
+        start = dict(Action="run", Test="TestFeature")
+        passed = dict(start, Action="pass")
+        failed = dict(start, Action="fail")
+        tests = ["TestFeature"]
+        self.assertEqual(content._failures(result(0, start, passed, dict(Action="pass")), tests), [])
+        self.assertEqual(content._failures(result(1, start, failed, dict(Action="fail")), tests), tests)
+        for bad in (result(0, dict(Action="pass")), result(1, start, failed, dict(Action="fail", FailedBuild="x")),
+                    result(1, start, failed, dict(Action="fail", Output="panic: unrelated")),
+                    result(0, start, dict(start, Action="skip"), dict(Action="pass")),
+                    result(1, start, failed, dict(Action="fail", Test="Other")),
+                    result(1, start, passed, dict(Action="fail")), result(1, start, failed),
+                    result(0, start, passed, dict(Action="pass", Output="ok (cached)"))):
+            with self.assertRaises(ValueError):
+                content._failures(bad, tests)
+
+    def _go_source(self):
+        base = """ID string `json:"release_id"`
+Hash string `json:"release_sha256"`
+Totals counts `json:"totals"`
+Sources int `json:"sources"`
+ActiveSources int `json:"active_sources"`
+Sources []source `json:"sources"`
+Practices []practice `json:"practices"`
+Categories []category `json:"categories"`
+render(r)"""
+        tables = dict(categories='P int `json:"practices"`\nR int `json:"rules"`\nA int `json:"active_rules"`',
+                      sources='Active []string `json:"active_rule_ids"`',
+                      practices='OK bool `json:"eligible"`\nRules []string `json:"rule_ids"`\nWhy []string `json:"reasons"`')
+        return base, tables
+
+    def _prepare_measurement(self):
+        fixture = test_acceptance.ReportContentTests()
+        fixture.setUp()
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        module = self.module = Path(temp.name) / "mvp-0"
+        inputs = self.inputs = Path(temp.name) / "inputs"
+        for release in ("original", "pilot"):
+            kb = inputs / release / "mvp-0/kb"
+            kb.mkdir(parents=True)
+            (kb / "release.json").write_text(json.dumps(fixture.release, indent=2) + "\n")
+            (kb / "category_policies.json").write_text(json.dumps(fixture.policies))
+        application = module / "internal/application"
+        application.mkdir(parents=True)
+        source = self.source = application / "commands_coverage.go"
+        base, tables = self._go_source()
+        self.base = base
+        source.write_text(base)
+        for table, fields in tables.items():
+            (application / f"coverage_{table}.go").write_text(fields)
+        for idx, stem in enumerate(["commands_coverage", *("coverage_" + key for key in tables)]):
+            (application / (stem + "_test.go")).write_text(f"func TestCase{idx}(t *testing.T) {{}}")
+        self.names = content._feature_tests(application)
+        versions = {content._inject(base, name, "render(r)", "r", tables): name for name in content.CATALOGUE}
+        self.assertEqual(len(versions), 12)
+        self.assertIn('Sources int `json:"sources"`', next(k for k, v in versions.items() if v == "rename-sources"))
+        for key, renamed in content.RENAMES.items():
+            tag = f'json:"{key}"'
+            start = base.rindex(tag)
+            self.assertEqual(versions[base[:start] + f'json:"{renamed}"' + base[start + len(tag):]], "rename-" + key)
+
+        def run(args, *, cwd, env, **kwargs):
+            self.assertNotEqual(cwd, module)
+            self.assertEqual(env["GOPROXY"], "off")
+            if args[1] == "env":
+                return subprocess.CompletedProcess(args, 0, "modules\ncache\n")
+            snapshot = (cwd / source.relative_to(module)).read_text()
+            mutation = versions[snapshot] if snapshot != base else None
+            if self.intercept:
+                override = self.intercept(args, cwd, mutation)
+                if override is not None:
+                    return override
+            if args[1] == "kb-coverage":
+                release = args[3].parents[1].name
+                if mutation is None:
+                    self.controls.append((release, args[-1]))
+                    payload = fixture.markdown if args[-1] == "markdown" else json.dumps(fixture.clean)
+                else:
+                    self.assertEqual((release, args[-1]), ("pilot", "json"))
+                    changed = content._mutate(fixture.clean, mutation)[1]
+                    payload = json.dumps(changed)
+                return subprocess.CompletedProcess(args, 0, payload)
+            if args[1] == "test":
+                self.assertIn("-count=1", args)
+                self.assertEqual(len(self.controls), 4)
+                self.tested.append(mutation)
+                return self._feature_result(args, self.names[0] if mutation == "active-source-total" else None)
+            return subprocess.CompletedProcess(args, 0, "")
+
+        self.fixture = fixture
+        self.enterContext(patch.object(content, "INPUT_DIGEST", content._inputs_digest(inputs)))
+        self.go = self.enterContext(patch.object(content.subprocess, "run", side_effect=run))
+
+    def _feature_result(self, args, failed):
+        events = []
+        for test in self.names:
+            events.extend([dict(Action="run", Test=test),
+                           dict(Action="fail" if test == failed else "pass", Test=test)])
+        events.append(dict(Action="fail" if failed else "pass"))
+        return subprocess.CompletedProcess(args, int(bool(failed)), "\n".join(map(json.dumps, events)))
+
+    def _measure(self, intercept=None, *, before="render(r)"):
+        self.intercept = intercept
+        self.controls, self.tested = [], []
+        return content.measure(self.module, self.inputs, before=before, report="r")
+
+    def test_measure_validates_both_controls_and_scores_only_verified_injections_in_copy(self):
+        self._prepare_measurement()
+
+        def ineffective(args, cwd, mutation):
+            if args[1] == "kb-coverage" and mutation == "release-hash":
+                return subprocess.CompletedProcess(args, 0, json.dumps(self.fixture.clean))
+
+        result = self._measure(ineffective)
+        self.assertEqual(self.source.read_text(), self.base)
+        self.assertEqual(self.controls, [(rel, fmt) for rel in ("original", "pilot") for fmt in ("json", "markdown")])
+        self.assertEqual(self.tested.count(None), 2)
+        self.assertEqual(self.tested.count("active-source-total"), 2)
+        self.assertNotIn("release-hash", self.tested)
+        self.assertEqual(len(result["injected"]), 11)
+        self.assertFalse(result["summary"]["complete"])
+        self.assertEqual(result["summary"]["feature"]["unknown"], ["release-hash"])
+        self.assertEqual(result["summary"]["feature"]["detected"], ["active-source-total"])
+        self.assertEqual(len(result["summary"]["independent_only"]), 10)
+        self.assertEqual(result["summary"]["independent"]["detected"], list(content.CATALOGUE))
+        (self.inputs / "pilot/mvp-0/kb/release.json").write_text("{}")
+        with self.assertRaisesRegex(ValueError, "archive"):
+            self._measure()
+
+    def test_measure_verifies_all_twelve_json_injections(self):
+        self._prepare_measurement()
+        result = self._measure()
+        self.assertEqual(result["injected"], list(content.CATALOGUE))
+        self.assertTrue(result["summary"]["complete"])
+        self.assertEqual(result["summary"]["independent"]["detected"], list(content.CATALOGUE))
+        self.assertEqual(result["summary"]["feature"]["detected"], ["active-source-total"])
+        self.assertIsNone(self.tested[0])
+        self.assertIsNone(self.tested[-1])
+        self.assertEqual(self.source.read_text(), self.base)
+
+    def test_measure_checks_rows_independently_for_both_formats_and_releases(self):
+        self._prepare_measurement()
+
+        def wrong_row(args, cwd, mutation):
+            if args[1] == "kb-coverage" and (args[3].parents[1].name, args[-1]) == (release, fmt):
+                if fmt == "json":
+                    payload = json.dumps(content._mutate(self.fixture.clean, "category-active-rules")[1])
+                else:
+                    payload = self.fixture.markdown.replace("| 3 | 2 |", "| 3 | 0 |")
+                return subprocess.CompletedProcess(args, 0, payload)
+
+        for release in ("original", "pilot"):
+            for fmt in ("json", "markdown"):
+                with self.subTest(release=release, fmt=fmt):
+                    with self.assertRaises(content.ContentError) as error:
+                        self._measure(wrong_row)
+                    label = "JSON" if fmt == "json" else "Markdown"
+                    self.assertEqual(error.exception.location, (label, "categories", "a", "active_rules"))
+                    self.assertFalse(self.tested)
+
+    def test_measure_build_failure_timeout_and_unstable_failure_are_unknown(self):
+        self._prepare_measurement()
+
+        def errors(args, cwd, mutation):
+            if args[1] == "build" and mutation == "practice-eligible":
+                raise subprocess.CalledProcessError(1, args)
+            if args[1] == "test" and mutation == "practice-rule-ids":
+                raise subprocess.TimeoutExpired(args, 180)
+            if args[1] == "test" and mutation == "active-source-total" and mutation in self.tested:
+                return self._feature_result(args, self.names[1])
+
+        result = self._measure(errors)
+        unknown = {"practice-eligible": "CalledProcessError", "practice-rule-ids": "TimeoutExpired",
+                   "active-source-total": "unstable failure"}
+        self.assertEqual({r["name"]: r["error"] for r in result["mutations"] if "error" in r}, unknown)
+        self.assertEqual(result["summary"]["feature"]["unknown"], list(unknown))
+        self.assertFalse(result["summary"]["feature"]["detected"])
+        self.assertFalse(result["summary"]["complete"])
+        self.assertNotIn("practice-eligible", result["injected"])
+        self.assertNotIn("practice-eligible", self.tested)
+        self.assertEqual(self.tested.count(None), 2)
+        self.assertEqual(self.source.read_text(), self.base)
+
+    def test_measure_rejects_broken_build_and_timeout_on_controls(self):
+        self._prepare_measurement()
+
+        def broken_control(args, cwd, mutation):
+            if args[1] == command:
+                raise error
+
+        for command, error in (("build", subprocess.CalledProcessError(1, "go")),
+                               ("test", subprocess.TimeoutExpired("go", 180))):
+            with self.subTest(command=command), self.assertRaises(type(error)):
+                self._measure(broken_control)
+            self.assertFalse(self.tested)
+
+    def test_measure_rejects_post_restore_feature_or_archive_drift(self):
+        self._prepare_measurement()
+
+        def drift(args, cwd, mutation):
+            if args[1] == "test" and mutation is None and self.tested:
+                self.assertEqual((cwd / self.source.relative_to(self.module)).read_text(), self.base)
+                if kind == "feature":
+                    return self._feature_result(args, self.names[0])
+                (cwd.parent / "inputs/extra").write_text("drift")
+
+        for kind in ("feature", "archive"):
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "control drift"):
+                self._measure(drift)
+            self.assertFalse((self.inputs / "extra").exists())
+
+    def test_measure_rejects_symlinks_before_running_go(self):
+        self._prepare_measurement()
+        for root in (self.module, self.inputs):
+            with self.subTest(root=root):
+                link = root / "link"
+                link.symlink_to(self.source)
+                with self.assertRaisesRegex(ValueError, "symbolic links"):
+                    self._measure()
+                link.unlink()
+        self.go.assert_not_called()
+
+    def test_measure_ambiguous_statement_preserves_only_wire_tag_injections(self):
+        self._prepare_measurement()
+        result = self._measure(before="Sources ")
+        renames = ["rename-" + field for field in content.RENAMES]
+        self.assertEqual(result["injected"], renames)
+        self.assertEqual(self.tested, [None, *renames, None])
+        self.assertEqual(result["summary"]["feature"]["unknown"],
+                         [name for name in content.CATALOGUE if name not in renames])
+        self.assertFalse(result["summary"]["complete"])
+        self.assertEqual(self.source.read_text(), self.base)

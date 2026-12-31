@@ -638,6 +638,27 @@ class LifecycleTest(Fixture):
                 self.call("pause", *self.flags, "--reason", "upgrade")
                 recovery.resume(self.registry, self.task, "two", 1)
 
+    def test_protocol_upgrades_copy_workspace_lease_and_survive_takeover(self):
+        self.new()
+        db = self.registry.db
+        for _ in range(2):
+            row = life.state(db, self.task)
+            life.protect_acceptance(db, row)
+            life._protect_protocol(db, row, "execution_group_v1")
+        for generation in (1, 2):
+            row = life.state(db, self.task)
+            self.assertEqual(row["generation"], generation)
+            life._reservations(db, row)
+            leases = {resource: tuple(fields) for resource, *fields in db.execute(
+                "SELECT resource,workspace_id,task_id,run_id,owner,generation,expires_at FROM leases")}
+            for flag, resource in (("acceptance_v1", "protocol:acceptance-v1"),
+                                   ("execution_v1", "protocol:execution-v1")):
+                self.assertEqual(row["details"]["proposal"][flag], 1)
+                self.assertEqual(leases[resource], leases["workspace"])
+            if generation == 1:
+                self.call("pause", *self.flags, "--reason", "upgrade")
+                recovery.resume(self.registry, self.task, "two", 1)
+
     def test_pre_upgrade_reservation_check_fails_closed_for_active_quotas(self):
         self.new("--budgets", '{"max_tokens":25}')
         db = self.registry.db

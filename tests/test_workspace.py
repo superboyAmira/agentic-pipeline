@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from pipeline.workspace import (_content, check_resources, choose_workspace, inspect_workspace,
+from pipeline.workspace import (_content, check_resources, choose_workspace, inspect_linked_child, inspect_workspace,
                                 reconcile_workspace, verify_workspace)
 
 
@@ -53,6 +53,25 @@ class WorkspaceTest(unittest.TestCase):
 
     def snapshot(self):
         return inspect_workspace(self.root)
+
+    def test_linked_child_requires_canonical_bidirectional_registration(self):
+        linked = self.linked_fixture("side")
+        parent = self.snapshot()
+        child = inspect_linked_child(parent, linked, "side")
+        alias = self.home / "alias"
+        alias.symlink_to(linked)
+        for path, branch in ((alias, "side"), (self.root, "main"), (linked, "wrong"),
+                             (linked / "missing", "side")):
+            with self.subTest(path=path, branch=branch), self.assertRaises(ValueError):
+                inspect_linked_child(parent, path, branch)
+        (linked / "tracked").write_text("change")
+        with self.assertRaisesRegex(ValueError, "dirty"):
+            inspect_linked_child(parent, linked, "side")
+        self.assertNotEqual(inspect_linked_child(parent, linked, "side", recorded=child)["fingerprint"],
+                            child["fingerprint"])
+        (self.root / ".git/worktrees/linked/gitdir").write_text(str(self.root / ".git"))
+        with self.assertRaisesRegex(ValueError, "registration"):
+            inspect_linked_child(parent, linked, "side", recorded=child)
 
     def test_git_inspection_timeout_is_bounded(self):
         with patch("pipeline.workspace.subprocess.run", side_effect=subprocess.TimeoutExpired("git", 1)) as run:

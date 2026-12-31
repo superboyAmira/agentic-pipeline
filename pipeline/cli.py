@@ -46,7 +46,7 @@ def execute(args):
             raise ValueError("registry and project paths must be separate")
     if args.command == "profiles":
         return profiles(target, args.profile)
-    if args.command in ("next", "reconcile"):
+    if args.command in ("next", "reconcile", "execution", "preview-group"):
         with guidance.readonly(target, args.profile) as registry:
             return args.handler(registry, args)
     if args.command == "metering":
@@ -72,7 +72,7 @@ def main(argv=None):
         result = execute(args)
         print(safe_json(result))
         if (args.command == "doctor" and not result["ok"]
-                or args.command == "verify" and result["status"] in ("fail", "stale")
+                or args.command in ("verify", "integrate") and result["status"] in ("fail", "stale")
                 or getattr(args, "action", None) in ("run", "suite", "mutate") and result["success"] is not True):
             return 1
         return 0

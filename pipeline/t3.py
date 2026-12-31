@@ -22,6 +22,7 @@ RUN_IDS = ("childRunId", "latestTerminalRunId", "runId")
 _PENDING = ("hasPendingQuestion", "hasPendingApproval", "waitTimedOut", "timedOut")
 SETTLEMENT_FIELDS = {"workState", "hasPendingChildRuns", "latestTerminalStatus",
                      "pendingApproval", "pendingQuestion", "failureKind", "runtimeMode", "interactionMode", *_PENDING}
+TIMING_FIELDS = {"startedAt", "completedAt", "permissionWaits"}
 
 
 def _one(entries, key, value):
@@ -66,6 +67,14 @@ def _route(target):
     return provider, model, options.copy()
 
 
+def execution_alias(target):
+    """Antigravity can include the thought level in the execution ID only."""
+    if (target.get("providerInstanceId") == "antigravity" and target.get("driverKind", "antigravity") == "antigravity"
+            and target.get("model") == "gemini-4-neon"
+            and _options(target.get("options")) == {"thought_level": "high"}):
+        return "gemini-4-neon-high"
+
+
 def validate_observed(target: dict, observed: dict) -> str | None:
     """Validate the route and return only the execution model confirmed by T3."""
     if not isinstance(target, dict) or not isinstance(observed, dict):
@@ -86,13 +95,8 @@ def validate_observed(target: dict, observed: dict) -> str | None:
         del options["cyberAccessProgram"]
     if options != expected:
         raise ValueError("T3 options mismatch")
-    # Antigravity includes the thought level in the execution ID only.
-    if executed is not None and executed != target["model"]:
-        if not (driver == target["providerInstanceId"] == "antigravity"
-                and target["model"] == "gemini-4-neon"
-                and expected == {"thought_level": "high"}
-                and executed == "gemini-4-neon-high"):
-            raise ValueError("T3 route mismatch: executedModel")
+    if executed is not None and executed != target["model"] and executed != execution_alias(target):
+        raise ValueError("T3 route mismatch: executedModel")
     return executed
 
 
@@ -102,13 +106,23 @@ def validate_inputs(before: dict, after: dict) -> None:
         raise ValueError("missing or changed review inputs")
 
 
-def validate_access(host, details):
+def validate_access(host, details, *, check_changes=True):
     """Compare native evidence with the original launch, including on takeover."""
     mode = details.get("launch", {}).get("interactionMode")
     if mode is not None and host.get("interactionMode", mode) != mode:
         raise ValueError("T3 host access mismatch")
-    if (mode == "plan" or details.get("scope") == []) and host.get("changedFiles", []) != []:
+    if check_changes and (mode == "plan" or details.get("scope") == []) and host.get("changedFiles", []) != []:
         raise ValueError("read-only T3 host reported changes")
+
+
+def terminal_result(host):
+    """Translate native termination without treating an interruption as success."""
+    status = host.get("status")
+    result = "failed" if status == "interrupted" else status
+    if result == "running":
+        raise ValueError("unsettled T3 host work")
+    validate_status(host, result)
+    return result
 
 
 def validate_status(host: dict, status: str) -> None:
@@ -169,14 +183,48 @@ def validate_parent(capabilities: dict) -> dict:
     return parent
 
 
-def launch(role: str, request_id: str, capabilities: dict, *, full_access=False, auto=True, target=None) -> dict:
+def parent_checkout(parent, project, parent_id, current):
+    """Bind the capabilities/session identity to a thread or its project's main root."""
+    if (not isinstance(parent, dict) or not parent_id or parent.get("threadId") != parent_id
+            or parent.get("branch") != current["branch"] or not current["branch"]
+            or "worktreePath" not in parent):
+        raise ValueError("invalid native parent thread")
+    path = parent["worktreePath"]
+    if path is None:
+        if (not isinstance(project, dict) or not parent.get("projectId")
+                or project.get("id") != parent["projectId"]
+                or current["git_dir_id"] != current["common_dir_id"]):
+            raise ValueError("missing native parent project root")
+        path = project.get("workspaceRoot")
+    if path != current["path"]:
+        raise ValueError("native parent checkout mismatch")
+    return dict(threadId=parent_id, branch=current["branch"], path=path)
+
+
+def checkout(raw):
+    """Project t3_thread_read without retaining messages, activity or titles."""
+    if (not isinstance(raw, dict) or not isinstance(raw.get("thread"), dict)
+            or not isinstance(raw.get("recentRuns"), list) or not raw["recentRuns"]
+            or not isinstance(raw["recentRuns"][0], dict)):
+        raise ValueError("missing typed T3 thread and latest run")
+    thread, run = raw["thread"], raw["recentRuns"][0]
+    keys = ("threadId", "parentThreadId", "relationshipToParent", "branch", "worktreePath",
+            "latestRunId", "runtimeMode", "interactionMode")
+    fields = ("runId", "status", "model", "providerInstanceId", "executedModel")
+    return dict(thread={k: thread[k] for k in keys if k in thread},
+                recentRuns=[{k: run[k] for k in fields if k in run}])
+
+
+def launch(role: str, request_id: str, capabilities: dict, *, full_access=False, auto=True, target=None,
+           isolation="shared") -> dict:
     """Build an automatic launch without overriding an explicit access restriction."""
     if not isinstance(role, str) or role not in _WRITERS | _REVIEWERS | _SUPPORT | {"parent", "planner"}:
         raise ValueError("unknown T3 role")
     if not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:/@+-]{1,128}", request_id):
         raise ValueError("invalid clientRequestId")
     review = role in _REVIEWERS
-    if auto is not True or full_access is not False:
+    if (auto is not True or full_access is not False
+            or isolation != "shared" and (isolation != "worktree" or role != "implementer")):
         raise ValueError("invalid T3 access choice")
     parent = validate_parent(capabilities)
     if target is None:
@@ -186,7 +234,7 @@ def launch(role: str, request_id: str, capabilities: dict, *, full_access=False,
             raise ValueError("invalid pinned T3 access")
         target = _bind(_route(target), capabilities)
     return {
-        "clientRequestId": request_id, "mode": "async", "isolation": "shared",
+        "clientRequestId": request_id, "mode": "async", "isolation": isolation,
         "role": "review" if review else "research" if role in _SUPPORT else "implementation",
         "interactionMode": "plan" if review or role in _SUPPORT else "default", "runtimeMode": "auto",
         "target": target,

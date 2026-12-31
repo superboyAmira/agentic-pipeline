@@ -12,7 +12,7 @@ from unittest.mock import patch
 from pipeline import guidance
 from pipeline.artifacts import read_artifact, snapshot_changes, write_artifact
 from pipeline.privacy import REDACTED, redact
-from pipeline.registry import Fence, Registry, SCHEMA_VERSION
+from pipeline.registry import AttemptState, Fence, Registry, SCHEMA_VERSION, active_slots, attempt_state, change_blockers
 
 
 class RegistryTests(unittest.TestCase):
@@ -59,6 +59,28 @@ class RegistryTests(unittest.TestCase):
             self.db.execute("INSERT INTO agents(id,task_id,request_id) VALUES('b','AL-001','stable')")
         self.db.executemany("INSERT INTO config(scope,scope_id,key,value) VALUES(?,?,'model','1')",
                             [("repo", "p1"), ("repo", "p2"), ("global", "")])
+
+    def test_independent_attempt_evidence_and_blockers(self):
+        cases = [
+            ("running", "implementer", {}, (True, False, False)),
+            (None, "research", {}, (True, False, False)),
+            ("completed", "implementer", {}, (False, True, False)),
+            ("completed", "implementer", {"needs_change_resolution": True}, (False, True, True)),
+            ("not_dispatched", "implementer", {}, (False, False, False)),
+            ("failed", "implementer", {}, (False, False, True)),
+            ("failed", "implementer", {"disposition": {"reason": "restored"}}, (False, False, False)),
+            ("cancelled", "quality", {}, (False, False, False)),
+            ("failed", "quality", {"problems": ["changed inputs"]}, (False, False, True)),
+            ("stopped", "fixer", {}, (False, False, True)),
+        ]
+        for index, (status, role, details, expected) in enumerate(cases):
+            self.db.execute("""INSERT INTO agents(id,task_id,request_id,role,status,details)
+                               VALUES(?,'AL-001',?,?,?,?)""", (str(index), str(index), role, status, json.dumps(details)))
+            row = self.db.execute("SELECT * FROM agents WHERE id=?", (str(index),)).fetchone()
+            self.assertEqual(attempt_state(row), AttemptState(*expected))
+        self.assertEqual([j["id"] for j in active_slots(self.db, "AL-001")], ["0", "1"])
+        self.assertEqual([j["id"] for j in change_blockers(self.db, "AL-001")], ["3", "5", "8", "9"])
+        self.assertFalse(change_blockers(self.db, "AL-002"))
 
     def test_contention_and_rollback(self):
         other = self.open_registry()

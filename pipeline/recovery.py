@@ -1,9 +1,10 @@
 """Read-only restart diagnostics and explicit, evidence-bound takeover."""
 from contextlib import nullcontext
 import json
+from pathlib import Path
 import time
 
-from . import budgets, lifecycle as life, receipts, t3, usage
+from . import budgets, lifecycle as life, receipts, routing, t3, usage
 from .artifacts import plan_id, read_artifact
 from .privacy import redact, safe_json
 
@@ -95,6 +96,20 @@ def _verify_plan(registry, row):
     read_artifact(registry, plan_id(registry, row))
 
 
+def _integration(db, task_id, current, result, action):
+    from .integration import pending
+
+    if current and (state := pending(db, task_id, current)):
+        result["integration"] = state
+        if state["state"] == "intermediate":
+            return "inspect_integration"
+        if action == "reconcile_changes" and state["state"] == "applied":
+            return "integrate_group"
+        if action not in ("resume", "reconcile_changes", "inspect_blocker"):
+            return "integrate_group"
+    return action
+
+
 def bundle(registry, task_id, *, job_offset=0):
     """Bounded hints only. resume rechecks the full task, including every job."""
     db = registry.db
@@ -176,6 +191,7 @@ def bundle(registry, task_id, *, job_offset=0):
         elif checks and checks[0]["stale"]:
             action = "reverify"
     if action != "restore_recorded_workspace":
+        action = _integration(db, task_id, current, result, action)
         if result["running_checks"]["entries"] or (job_offset and _running_checks(db, task_id).fetchone()):
             action = "reconcile_checks"
         if result["jobs"]["entries"] or (job_offset and unresolved(db, task_id).fetchone()):
@@ -204,7 +220,73 @@ def _owner_evidence(row, new_owner, proof):
             "source": life._text(proof.get("source"))}
 
 
-def _jobs(registry, row, evidence, repairs, snapshot):
+def _settle_recovered(registry, row, job, details, proof, values, current, tree):
+    """Keep adoption separate from the host's proof of termination."""
+    from .dispatch import _check_writer, _paths, review_inputs, stopped_review
+    from .settings import layers_digest
+    from .verification import invalidate
+
+    db = registry.db
+    problems = []
+    policy = life.requirements(registry, row["task_id"]).get("routing_v1")
+    if policy:
+        routing.validate_job(db, job, details, policy)
+    isolated = details.get("launch", {}).get("isolation") == "worktree"
+    if details.get("scope") == []:
+        try:
+            if proof.get("changedFiles", []) != [] or not current:
+                raise ValueError("unexpected review changes")
+            t3.validate_inputs(details["before"], review_inputs(registry, row, current))
+        except (ValueError, OSError):
+            problems.append("changed inputs")
+    elif details.get("scope") and (isolated or "changedFiles" in proof):
+        # An isolated writer must leave the parent unchanged even without a child path report.
+        try:
+            if isolated and "changedFiles" in proof:
+                reported = _paths(Path(row["path"]), proof["changedFiles"])
+                if not set(reported) <= set(details["scope"]):
+                    raise ValueError("outside native child scope")
+                details["recovered_paths_v1"] = layers_digest(reported)
+            problems.extend(_check_writer(db, Path(row["path"]), job, details, proof, tree))
+        except (ValueError, OSError):
+            problems.append("invalid host file attribution")
+    metrics, reported = usage.receipt(details.get("metrics", {}), proof.pop("metrics", None),
+                                      problems, settle=True)
+    observed = proof.pop("observed", None)
+    if observed is not None:
+        try:
+            observed = receipts.project(dict(host={}, observed=observed))["observed"]
+            if t3.validate_observed(details.get("launch", {}).get("target"), observed) is None:
+                problems.append("missing execution evidence")
+            else:
+                details["observed"] = {**observed, "options": t3._options(observed["options"])}
+        except ValueError:
+            details["route_mismatch"] = True
+    if details.get("route_mismatch") or usage.route_mismatch(
+            job["model"], metrics, provider=job["provider"], details=details):
+        problems.append("route mismatch")
+        usage.mark_conflict(metrics)
+    record = usage.settlement(proof, values, reported)
+    for key in t3.TIMING_FIELDS:
+        proof.pop(key, None)
+    # Never persist host paths for a read-only violation or use them to attest a writer.
+    if proof.get("changedFiles", []) != []:
+        proof.pop("changedFiles")
+    proof["settlement_v1"] = record
+    details.update(settlement_v1=record, metrics=metrics, problems=problems)
+    if problems or proof["status"] != "completed":
+        proof["rejection_v1"] = details["rejection_v1"] = problems or [proof["status"]]
+    if stopped_review(job, details, proof) and "changed inputs" not in problems:
+        proof["disposition"] = details["disposition"] = dict(
+            request_id=job["request_id"], reason="Discarded " + proof["status"] + " review")
+    if problems:
+        proof["problems"] = problems
+        invalidate(db, row["task_id"])
+    usage.save(db, job, metrics, usage.duration(record))
+    db.execute("UPDATE agents SET details=? WHERE id=?", (safe_json(details), job["id"]))
+
+
+def _jobs(registry, row, evidence, repairs, snapshot, current, tree):
     db, task_id = registry.db, row["task_id"]
 
     if not isinstance(evidence, (tuple, list)) or not all(isinstance(p, dict) for p in evidence):
@@ -214,15 +296,15 @@ def _jobs(registry, row, evidence, repairs, snapshot):
         raise ValueError("invalid or duplicate request evidence")
     for job in unresolved(db, task_id).fetchall():
         proof = by_request.pop(job["request_id"], None)
-        if not proof or proof.get("status") not in TERMINAL_JOBS:
+        if not proof or proof.get("status") not in (*TERMINAL_JOBS, "interrupted"):
             raise ValueError("unresolved T3 request, reconcile before resume")
         proof = dict(proof)
         correcting = "repair_reason" in proof
         if correcting:
             reason = proof.pop("repair_reason")
             repairs.append(receipts.correct(registry, row, job["request_id"], proof, reason, snapshot))
-            job = db.execute("SELECT * FROM agents WHERE id=?", (job["id"],)).fetchone()
-        details = json.loads(db.execute("SELECT details FROM agents WHERE id=?", (job["id"],)).fetchone()[0])
+        job = db.execute("SELECT * FROM agents WHERE id=?", (job["id"],)).fetchone()
+        details = json.loads(job["details"])
         repaired = details.get("repaired_v1")
         if repaired and proof.get("status") != repaired:
             raise ValueError("contradictory repaired T3 settlement")
@@ -230,11 +312,18 @@ def _jobs(registry, row, evidence, repairs, snapshot):
         status = proof["status"]
         fields = {"request_id", "status", "source", "taskId", "childThreadId",
                   "environmentId", "clientRequestId", *t3.RUN_IDS}
-        if status not in ("stopped", "not_dispatched"):
-            t3.validate_status(proof, status)
-            t3.validate_access(proof, details)
+        native = status not in ("stopped", "not_dispatched")
+        values = receipts.identities(job, proof) if status != "not_dispatched" else {}
+        complete = native and receipts.complete(job, proof, values)
+        if (status == "interrupted" or details.get("cancel_requested_v1")) and not complete:
+            raise ValueError("incomplete T3 settlement identities")
+        if native:
+            t3.terminal_result(proof)
+            t3.validate_access(proof, details, check_changes=not complete)
             fields.update(t3.SETTLEMENT_FIELDS)
-            if details.get("scope") == []:
+            if complete:
+                fields.update({"changedFiles", "observed", "metrics", *t3.TIMING_FIELDS})
+            elif details.get("scope") == []:
                 fields.add("changedFiles")
         if proof.keys() - fields:
             raise ValueError("unexpected T3 evidence fields")
@@ -246,8 +335,10 @@ def _jobs(registry, row, evidence, repairs, snapshot):
                     or any(job[k] is not None for k in ("t3_task_id", "thread_id", "t3_run_id", "environment_id"))):
                 raise ValueError("cannot rule out T3 dispatch")
         elif not correcting:
-            receipts.bind(registry, job, receipts.identities(job, proof))
+            receipts.bind(registry, job, values)
         source = life._text(proof.get("source"))
+        if complete:
+            _settle_recovered(registry, row, job, details, proof, values, current, tree)
         # Host completion alone never constitutes an accepted result.
         db.execute("UPDATE agents SET status=?,updated_at=? WHERE id=?",
                    ("not_dispatched" if task is None else "stopped", time.time(), job["id"]))
@@ -290,7 +381,8 @@ def resume(registry, task_id, owner, generation, *, stopped=None, jobs=(), check
         raise ValueError("stale generation")
     proof = _owner_evidence(row, owner, stopped)
     _verify_plan(registry, row)
-    current = life.inspect_bound(row) if row["workspace"] else None
+    tree = [] if isinstance(jobs, (tuple, list)) and jobs else None
+    current = life.inspect_bound(row, tree=tree) if row["workspace"] else None
     if current and current["fingerprint"] != row["workspace"]["fingerprint"]:
         if not isinstance(changes, dict) or changes.get("fingerprint") != current["fingerprint"]:
             raise ValueError("reconcile partial changes against current fingerprint")
@@ -305,7 +397,7 @@ def resume(registry, task_id, owner, generation, *, stopped=None, jobs=(), check
         life._reservations(db, row)
         life.requirements(registry, task_id)
         repairs = []
-        reconciled = list(_jobs(registry, row, jobs, repairs, snapshot))
+        reconciled = list(_jobs(registry, row, jobs, repairs, snapshot, current, tree))
         interrupted = _checks(db, task_id, checks)
         if proof:
             life._end(db, row, "interrupted", {"stopped": proof})
@@ -333,5 +425,5 @@ def resume(registry, task_id, owner, generation, *, stopped=None, jobs=(), check
             result["next_action"] = "inspect_blocker"
             result["blocker"] = "completed agent usage model mismatch"
         else:
-            result["next_action"] = "inspect_progress_and_reverify"
+            result["next_action"] = _integration(db, task_id, current, result, "inspect_progress_and_reverify")
         return result

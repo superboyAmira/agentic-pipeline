@@ -38,8 +38,53 @@ def _decode(raw):
         return raw
 
 
-def _epoch(stamp):
-    return datetime.fromisoformat(stamp).timestamp()
+def _instant(value):
+    """Native run timestamps need an explicit zone. Never infer one from this machine."""
+    if isinstance(value, str):
+        try:
+            stamp = datetime.fromisoformat(value)
+            if stamp.tzinfo is not None:
+                return stamp.timestamp()
+        except (ValueError, OverflowError, OSError):
+            pass
+    return None
+
+
+def settlement(host, identities, metrics):
+    """Keep only run-bound times and counters, never approval or command bodies.
+
+    permissionWaits is the caller's projection of host request/resolution pairs.
+    A missing observation differs from an explicitly empty list.
+    """
+    start, end = _instant(host.get("startedAt")), _instant(host.get("completedAt"))
+    if start is not None and end is not None and end < start:
+        start = end = None
+    waits = None
+    if isinstance(host.get("permissionWaits"), list):
+        waits = []
+        for entry in host["permissionWaits"]:
+            if not isinstance(entry, dict) or entry.get("runId") != identities["t3_run_id"]:
+                waits = None
+                break
+            begin, finish = _instant(entry.get("requestedAt")), _instant(entry.get("resolvedAt"))
+            if (begin is None or start is not None and begin < start or end is not None and begin > end
+                    or finish is not None and (finish < begin or end is not None and finish > end)):
+                waits = None
+                break
+            waits.append(dict(requested=begin, resolved=finish))
+    return dict(host_status=host["status"], identities=identities, started=start, ended=end,
+                permission_waits=waits, reported={k: metrics.get(k) for k in _FIELDS})
+
+
+def duration(record):
+    if record["started"] is not None and record["ended"] is not None:
+        return record["ended"] - record["started"]
+
+
+def mark_conflict(metrics):
+    metrics.update(conflict=True, usageCoverage="conflict", **dict.fromkeys(_FIELDS))
+    if "projection_v1" in metrics:
+        metrics["projection_v1"] = dict(metrics["projection_v1"], covered=0)
 
 
 def _count(n):
@@ -82,9 +127,14 @@ def _turn(fields):
         else:
             invalid = True
     begin = finish = None
+    zoned = False
     try:
-        begin = _epoch(start)
-        finish = _epoch(end) if end is not None else None
+        first = datetime.fromisoformat(start)
+        begin = first.timestamp()
+        if end is not None:
+            last = datetime.fromisoformat(end)
+            finish = last.timestamp()
+            zoned = first.tzinfo is not None and last.tzinfo is not None
     except (ValueError, OverflowError, OSError, TypeError):
         invalid = True
     if not isinstance(turn, str) or not turn:
@@ -97,7 +147,7 @@ def _turn(fields):
     if complete and (any(usage.get(k) is not None and not _count(usage[k]) for k in _FIELDS)
                      or cached is not None and (counts["inputTokens"] is None or cached > counts["inputTokens"])):
         invalid = True
-    return dict(thread=thread, turn=turn, started=begin, ended=finish, conflict=invalid,
+    return dict(thread=thread, turn=turn, started=begin, ended=finish, zoned=zoned, conflict=invalid,
                 incomplete=invalid or not complete, models=sorted(models),
                 model=next(iter(models)) if len(models) == 1 else None,
                 **(dict.fromkeys(_FIELDS) if invalid else counts))
@@ -260,6 +310,20 @@ def with_explicit(previous, metrics):
     return result
 
 
+def receipt(previous, reported, problems, *, settle):
+    """Keep contradictory counters unknown without reopening a confirmed native attempt."""
+    reported = {} if reported is None else reported
+    try:
+        return with_explicit(previous, reported), reported
+    except ValueError:
+        if not settle:
+            raise
+        problems.append("invalid measurements")
+        metrics = dict(previous)
+        mark_conflict(metrics)
+        return metrics, {}
+
+
 def _below_known(explicit, confirmed):
     """Missing counters can add spend, never offset already measured turns."""
     inputs = outputs = cached = uncached = 0
@@ -276,26 +340,81 @@ def _below_known(explicit, confirmed):
             or "inputTokens" in explicit and explicit["inputTokens"] < uncached + explicit.get("cachedInputTokens", cached))
 
 
-def route_mismatch(model, metrics):
-    return any(actual != model for actual in metrics.get("usageModels", []))
+def _execution(model, provider, details):
+    if isinstance(details, str):
+        details = json.loads(details)
+    launch = details.get("launch")
+    target = launch.get("target") if isinstance(launch, dict) else None
+    if (not isinstance(target, dict) or target.get("model") != model
+            or target.get("providerInstanceId") != provider or details.get("route_mismatch")):
+        return None
+    try:
+        return t3.validate_observed(target, details.get("observed"))
+    except ValueError:
+        return None
+
+
+def route_mismatch(model, metrics, *, provider=None, details=None):
+    """Only the exact native execution proven for this launch can supplement its model."""
+    extra = set(metrics.get("usageModels", ())) - {model}
+    if not extra:
+        return False
+    if len(extra) != 1 or not details or metrics.get("conflict"):
+        return True
+    executed = _execution(model, provider, details)
+    return executed is None or executed not in extra
 
 
 def _models(rows):
     return {m for r in rows for m in r.get("models", [r["model"]]) if m is not None}
 
 
+def _completed_settlement(job, record):
+    identities = record.get("identities") if isinstance(record, dict) else None
+    return (isinstance(identities, dict) and record.get("host_status") == "completed"
+            and all(identities.get(k) and identities[k] == job[k] for k in ("thread_id", "t3_task_id", "t3_run_id"))
+            and identities.get("environment_id") == dict(job).get("environment_id"))
+
+
+def pending_alias(job, details, models, rows=()):
+    """Only an otherwise clean recovered writer can still supply execution at adoption."""
+    if job is None or job["status"] != "stopped":
+        return False
+    if isinstance(details, str):
+        details = json.loads(details)
+    record = details.get("settlement_v1") or {}
+    target = details.get("launch", {}).get("target", {})
+    if (not details.get("scope") or details.get("observed") is not None or details.get("route_mismatch")
+            or details.get("problems") != [] or details.get("disposition") or not _completed_settlement(job, record)
+            or not isinstance(target, dict) or target.get("providerInstanceId") != job["provider"]
+            or target.get("model") != job["model"]):
+        return False
+    try:
+        alias = t3.execution_alias(target)
+    except ValueError:
+        return False
+    if not alias or set(models) - {job["model"]} != {alias}:
+        return False
+    start, end = record.get("started"), record.get("ended")
+    return all(r["thread"] == job["thread_id"]
+               and (start is None or r.get("zoned") and start <= r["started"])
+               and (end is None or r.get("zoned") and r["ended"] <= end) for r in rows)
+
+
 def current_mismatch(registry, job, metrics, *, source=_AUTO):
     """Read fresh evidence without changing counters, receipts or prior contradictions."""
-    if route_mismatch(job["model"], metrics):
+    if route_mismatch(job["model"], metrics, provider=job["provider"], details=job["details"]):
         return True
     if not job["thread_id"]:
         return False
     database = source if source is not _AUTO else t3.projection(registry)
-    return bool(database and _models(turns(database, job["thread_id"])) - {job["model"]})
+    return bool(database and route_mismatch(
+        job["model"], {"usageModels": _models(turns(database, job["thread_id"]))},
+        provider=job["provider"], details=job["details"]))
 
 
 def contradicted(registry, task_id, *, item_id=None, source=_AUTO):
-    jobs = registry.db.execute("""SELECT model,thread_id,json_extract(details,'$.metrics') AS metrics
+    jobs = registry.db.execute("""SELECT provider,model,thread_id,details,json_extract(details,'$.metrics') AS metrics
                                   FROM agents WHERE task_id=? AND status='completed'
                                   AND (? IS NULL OR work_item_id=?)""", (task_id, item_id, item_id)).fetchall()
     if source is _AUTO:
@@ -311,12 +430,45 @@ def require_routes(registry, task_id, *, item_id=None, source=_AUTO):
         raise ValueError("completed agent usage model mismatch")
 
 
-def _merge(rows, model, previous):
+def _review_projection(rows, job, details, explicit):
+    """Distinguish a proven review-only receipt from a pending post-READY projection."""
+    from .routing import REVIEWS
+
+    if len(rows) not in (1, 2) or job["status"] != "completed" or job["role"] not in REVIEWS:
+        return None
+    if isinstance(details, str):
+        details = json.loads(details)
+    result = details.get("review_result_v1") or {}
+    record = details.get("settlement_v1") or {}
+    if (details.get("result") != "completed" or details.get("problems") != [] or details.get("scope") != []
+            or not details.get("review_packet_v1") or result.get("complete") is not True
+            or result.get("missing") != [] or not _completed_settlement(job, record)
+            or record.get("reported") != explicit or not all(_count(explicit.get(k)) for k in _FIELDS)):
+        return None
+    executed = _execution(job["model"], job["provider"], details)
+    if not executed or any(r.get("incomplete") or not r.get("zoned") or r["model"] != executed
+                           or r["thread"] != job["thread_id"]
+                           or not all(_count(r.get(k)) for k in _FIELDS) for r in rows):
+        return None
+    ready, *rest = sorted(rows, key=lambda r: r["started"])
+    start, end = record.get("started"), record.get("ended")
+    if start is None or end is None or not ready["ended"] < start <= end:
+        return None
+    if not rest:
+        return "pending"
+    review, = rest
+    if start <= review["started"] <= review["ended"] <= end and all(review[k] == explicit[k] for k in _FIELDS):
+        return "matched"
+    return None
+
+
+def _merge(rows, model, previous, *, provider=None, details=None, defer_route=False, job=None):
     """Compare immutable completed turns. New turns can extend, never replace, evidence."""
     models = _models(rows)
+    evidence = models.union(previous.get("usageModels", ()))
     if previous.get("conflict"):
         # A counter conflict must not hide a later execution on the wrong model.
-        return dict(previous, usageModels=sorted(models.union(previous.get("usageModels", []))),
+        return dict(previous, usageModels=sorted(evidence),
                     **dict.fromkeys(_FIELDS))
     if not rows:
         return previous
@@ -324,8 +476,13 @@ def _merge(rows, model, previous):
     saved = previous.get("projection_v1", {})
     explicit = saved.get("explicit", {k: previous[k] for k in _FIELDS if previous.get(k) is not None})
     totals = summarize(rows)
-    conflict = (bool(models - {model}) or any(r.get("conflict") for r in rows)
-                or any(totals[k] is not None and totals[k] != value for k, value in explicit.items()))
+    # Preserve the original run counters. Only thread-wide claims constrain thread totals.
+    review = _review_projection(rows, job, details, explicit) if job is not None and explicit else None
+    claims = {} if review else explicit
+    conflict = (not defer_route and route_mismatch(model, {"usageModels": evidence}, provider=provider, details=details)
+                and not pending_alias(job, details, evidence, rows)
+                or any(r.get("conflict") for r in rows)
+                or any(totals[k] is not None and totals[k] != value for k, value in claims.items()))
     # Keep only digests of host turn IDs, timestamps and counts, never host bodies.
     confirmed = {}
     for row in rows:
@@ -341,17 +498,17 @@ def _merge(rows, model, previous):
     # Never fill gaps in model evidence from the requested route.
     model_coverage = ("unknown" if not models else
                       "complete" if all(r["model"] for r in rows) else "incomplete")
-    result.update(usageModels=sorted(models), usageModelCoverage=model_coverage, usageCoverage=totals["coverage"],
+    result.update(usageModels=sorted(evidence), usageModelCoverage=model_coverage, usageCoverage=totals["coverage"],
                   projection_v1=dict(confirmed=confirmed, explicit=explicit,
                                      turns=totals["turns"], covered=totals["covered"]))
-    if conflict or _below_known(explicit, confirmed.values()):
-        result["projection_v1"]["covered"] = 0
-        result.update(conflict=True, usageCoverage="conflict", **dict.fromkeys(_FIELDS))
-    elif any(row.get("incomplete") for row in rows):
+    if conflict or _below_known(claims, confirmed.values()):
+        mark_conflict(result)
+    elif review == "pending" or any(row.get("incomplete") for row in rows):
         # Retain explicit evidence for the next refresh without charging an unfinished turn.
         result.update(dict.fromkeys(_FIELDS))
+        result["usageCoverage"] = "incomplete"
     else:
-        result.update({k: explicit.get(k, totals[k]) for k in _FIELDS})
+        result.update({k: claims.get(k, totals[k]) for k in _FIELDS})
     return result
 
 
@@ -362,7 +519,11 @@ def measure_child(job, database, previous, *, legacy=False):
     if database is None or not thread:
         return previous
     rows = turns(database, thread)
-    return _merge(rows, job["model"], previous)
+    # During settlement the row predates the receipt. Dispatch checks the merged
+    # models against the incoming observation before saving any counters.
+    if "status" in job.keys() and job["status"] in ("dispatch_pending", "running"):
+        return _merge(rows, job["model"], previous, defer_route=True)
+    return _merge(rows, job["model"], previous, provider=job["provider"], details=job["details"], job=job)
 
 
 def unique_parent(db, run_id, thread, start, end):

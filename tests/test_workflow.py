@@ -40,9 +40,9 @@ class WorkflowTests(PipelineFixture):
 
     def execute(self):
         self.begin("4")
-        job = self.reserve()
+        job, = self.launch_group()
         self.file.write_text("fixed\n")
-        self.report(job)
+        self.assertEqual(self.finish_writer(job)["status"], "completed")
         self.verify()
         with self.assertRaisesRegex(ValueError, "parent-accepted"):
             self.end("4")
@@ -139,9 +139,10 @@ class WorkflowTests(PipelineFixture):
         self.begin("4")
         for path in (self.file, self.root / "second"):
             item = dispatch.ready(self.registry, self.task)[0]["item_id"]
-            job = self.reserve(item=item, files=[path.name])
+            job, = self.launch_group()
+            self.assertEqual((job["item_id"], job["files"]), (item, [path.name]))
             path.write_text("implemented\n")
-            self.report(job)
+            self.assertEqual(self.finish_writer(job)["status"], "completed")
             self.verify()
             self.invoke(verification.accept, item_id=item, reason="reviewed")
         path.unlink()
@@ -151,6 +152,13 @@ class WorkflowTests(PipelineFixture):
         path.write_text("implemented\n")
         self.verify()
         self.end("4")
+        path.write_text("changed after step four")
+        self.verify()
+        with self.assertRaisesRegex(ValueError, "parent-accepted"):
+            self.begin("4.5")
+        path.write_text("implemented\n")
+        self.verify()
+        self.begin("4.5")
 
     def test_stage_report_limits_usage_and_decision_reasons_to_selected_step(self):
         self.run_task()
@@ -429,11 +437,12 @@ class WorkflowTests(PipelineFixture):
         retry = self.call(*args)
         peer = self.reserve("plan-review")
         self.assertEqual((retry["attempt"], peer["attempt"]), (2, 2))
-        self.report(peer, host={"taskId": "first", "childThreadId": "reviewer"})
-        for host in ({"taskId": "first"}, {"taskId": "second", "childThreadId": "reviewer"}):
+        self.report(peer, host=dict(self.packet_receipt(peer)["host"], taskId="first", childThreadId="reviewer"))
+        second = dict(self.packet_receipt(retry)["host"], taskId="second")
+        for host in (dict(second, taskId="first"), dict(second, childThreadId="reviewer")):
             with self.assertRaisesRegex(ValueError, "duplicate"):
                 self.report(retry, host=host)
-        self.report(retry, host={"taskId": "second"})
+        self.report(retry, host=second)
         with self.assertRaisesRegex(ValueError, "duplicate"):
             self.call(*args)
         self.decision("plan")

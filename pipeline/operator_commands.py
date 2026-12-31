@@ -75,6 +75,7 @@ def register(subparsers):
     parser.add_argument("--all", action="store_true", dest="include_completed",
                         help="Include completed and abandoned tasks")
     command("status", _call(analytics.status, "task_id")).add_argument("task_id")
+    command("execution", _call(analytics.execution, "task_id")).add_argument("task_id")
     command("history", _call(analytics.history, "task_id")).add_argument("task_id")
 
     parser = command("recover", discover)

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -19,8 +20,9 @@ SOURCE = Path(__file__).resolve().parent
 NAME = "agentic-pipeline"
 MODULES = (
     "__init__", "__main__", "acceptance", "analytics", "artifacts", "batch", "budgets", "checks", "cli",
-    "config", "dashboard", "dispatch", "evals", "guidance", "legacy", "lifecycle", "mutations",
-    "operations", "operator_commands", "policy", "privacy", "receipts", "recovery", "registry", "reviews", "routing", "settings", "t3",
+    "config", "dashboard", "dispatch", "evals", "execution", "guidance", "integration", "legacy", "lifecycle", "mutations",
+    "operations", "operator_commands", "patches", "policy", "privacy", "receipts", "recovery", "registry",
+    "review_packet", "reviews", "routing", "settings", "t3",
     "task_commands", "usage", "verification", "workflow", "workflow_commands", "workspace",
 )
 DOCS = ("SKILL.md", "workflow.md", "roles.md", "recovery.md")
@@ -31,8 +33,10 @@ MARKER = b"agentic-pipeline T3 installer v1\n"
 # A fresh T3 shell may resolve python3 to an older system interpreter.
 LAUNCHER = f"""#!/bin/sh
 exec {shlex.quote(sys.executable)} -I -B -S -c '
-import sys
+import fcntl, os, sys
 from pathlib import Path
+lock = os.open(Path.home(), os.O_RDONLY | os.O_DIRECTORY)
+fcntl.flock(lock, fcntl.LOCK_SH)
 sys.path.insert(0, str(Path(sys.argv.pop(1)).resolve(strict=True).with_name("pipeline.zip")))
 from pipeline.cli import main
 sys.exit(main())
@@ -134,8 +138,6 @@ def ready(cli, skill):
 
 
 def dependencies():
-    import sqlite3
-
     subprocess.run(["git", "--version"], check=True, capture_output=True, timeout=10)
     db = sqlite3.connect(":memory:")
     try:
@@ -195,7 +197,44 @@ def switch(root, links, current, dest, staging):
         raise
 
 
-def install(action, home):
+def check_rollback(home, additional):
+    """Under the installer lock, inspect only a Boolean from each private snapshot."""
+    # install.sh runs this trusted distribution with -I, outside the current release.
+    sys.path.insert(0, str(SOURCE))
+    try:
+        from pipeline.guidance import readonly
+        from pipeline.registry import validate_profile
+    finally:
+        sys.path.pop(0)
+    for product in (home / "Library/Application Support" / NAME, *additional):
+        if not product.is_absolute():
+            raise ValueError("absolute registry home required")
+        if not os.path.lexists(product):
+            if product in additional:
+                raise ValueError("registry home unavailable")
+            continue
+        directory(product)
+        for profile in product.iterdir():
+            try:
+                validate_profile(profile.name)
+            except ValueError:
+                continue
+            if profile.is_symlink():
+                raise ValueError("unsafe registry profile")
+            root = profile / "registry"
+            if root.is_symlink():
+                raise ValueError("unsafe registry directory")
+            if not os.path.lexists(root / "registry.sqlite3"):
+                continue
+            with readonly(product, profile.name) as registry:
+                if registry.db.execute("""SELECT 1 FROM leases WHERE resource='protocol:execution-v1'
+                        UNION ALL SELECT 1 FROM events e JOIN tasks t ON t.id=e.task_id
+                        WHERE e.kind='execution_group_v1' AND t.status NOT IN ('completed','abandoned')
+                        LIMIT 1""").fetchone():
+                    raise ValueError("active execution group requires current release until task closure")
+
+
+def install(action, home, registry_homes=()):
     root = home / ".local/lib" / NAME
     links = {home / ".local/bin" / NAME: root / "current" / NAME,
              home / ".codex/skills" / NAME: root / "current/skill"}
@@ -219,6 +258,7 @@ def install(action, home):
     if action == "rollback":
         if not previous or current == previous:
             raise ValueError("no previous release")
+        check_rollback(home, registry_homes)
         dest = previous
     else:
         files = payload()
@@ -263,7 +303,11 @@ def main():
     parser = argparse.ArgumentParser(prog="install.sh", description=__doc__)
     parser.add_argument("action", nargs="?", default="install",
                         choices=("install", "update", "check", "rollback", "uninstall"))
+    parser.add_argument("--registry-home", action="append", type=Path, default=[],
+                        help="Additional absolute Pipeline --home to check before rollback (repeatable)")
     args = parser.parse_args()
+    if args.registry_home and args.action != "rollback":
+        parser.error("--registry-home applies only to rollback")
     if sys.version_info < (3, 11):
         parser.error("Python 3.11+ required")
     home = Path(os.environ.get("HOME", ""))
@@ -275,10 +319,10 @@ def main():
         fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            print(install(args.action, home.resolve(strict=True)))
+            print(install(args.action, home.resolve(strict=True), args.registry_home))
         finally:
             os.close(fd)
-    except (ImportError, OSError, ValueError, SyntaxError, subprocess.SubprocessError) as exc:
+    except (ImportError, OSError, ValueError, SyntaxError, sqlite3.Error, subprocess.SubprocessError) as exc:
         parser.error(str(exc))
 
 

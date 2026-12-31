@@ -4,9 +4,9 @@ from pathlib import Path
 import time
 from uuid import uuid4
 
-from . import acceptance, checks, dispatch, lifecycle as life, reviews, settings, usage, workspace
-from .artifacts import read_artifact, write_artifact
-from .config import inventory_pins
+from . import acceptance, checks, dispatch, execution, lifecycle as life, reviews, routing, settings, usage, workspace
+from .artifacts import read_artifact, read_task_artifact, write_artifact
+from .config import check_pins
 from .privacy import redact, safe_json
 
 
@@ -51,13 +51,17 @@ def invalidate(db, task_id):
 
 
 def _evidence(registry, task_id, artifact_id, kind):
-    if not registry.db.execute("SELECT 1 FROM artifacts WHERE id=? AND task_id=? AND kind=?",
-                               (artifact_id, task_id, kind)).fetchone():
-        raise ValueError(f"missing or mismatched {kind} artifact")
-    return read_artifact(registry, artifact_id)
+    return read_task_artifact(registry, task_id, artifact_id, kind=kind, label=kind)
 
 
 def require_green(registry, proof, *, gate=False, position=None):
+    key, report = _green_evidence(registry, proof, gate=gate)
+    if gate:
+        acceptance.require(report, position)
+    return key
+
+
+def _green_evidence(registry, proof, *, gate):
     latest = registry.db.execute("SELECT * FROM verifications WHERE task_id=? ORDER BY rowid DESC LIMIT 1",
                                  (proof["task_id"],)).fetchone()
     details = json.loads(latest["details"]) if latest else {}
@@ -78,7 +82,8 @@ def require_green(registry, proof, *, gate=False, position=None):
     # can still change independently between the snapshot and this gate.
     if context["plan_id"]:
         read_artifact(registry, context["plan_id"])
-    if settings.checked_config(registry, row)["digest"] != proof["config"]:
+    config = settings.checked_config(registry, row)
+    if config["digest"] != proof["config"]:
         raise ValueError("fresh full parent verification required")
     result = json.loads(_evidence(registry, proof["task_id"], latest["artifact_id"], "check"))
     if (not isinstance(result, dict) or result.get("verification_id") != latest["id"]
@@ -90,9 +95,29 @@ def require_green(registry, proof, *, gate=False, position=None):
     if (not saved or json.loads(saved[0]) != details or details.get("status") != "pass"
             or details.get("result_digest") != settings.layers_digest(result)):
         raise ValueError("mismatched verification evidence")
+    report = None
     if gate:
-        acceptance.require(result["acceptance"], position)
-    return latest["id"]
+        report = acceptance.report(row["details"].get("acceptance", {}), config, result, current=True)
+        if report != result.get("acceptance") or _verdict(result, "full", config) != "pass":
+            raise ValueError("incomplete or stale acceptance evidence")
+    return latest["id"], report
+
+
+def require_repair(registry, row, position):
+    """Only global criteria or those for this member justify repair on green."""
+    task_id = row["task_id"]
+    last = registry.db.execute("""SELECT name,status,fingerprint FROM verifications
+        WHERE task_id=? ORDER BY rowid DESC LIMIT 1""", (task_id,)).fetchone()
+    if last and last["name"] == "full":
+        if last["status"] == "fail" and last["fingerprint"] == life.bound_proof(row)["fingerprint"]:
+            return
+        if last["status"] == "pass":
+            _, report = _green_evidence(registry, snapshot(registry, task_id), gate=True)
+            try:
+                acceptance.require(report, position)
+            except ValueError:
+                return
+    raise ValueError("isolated repair requires a failed full gate or unmet critical criterion on this tree")
 
 
 def _require_active(db, row, key):
@@ -134,7 +159,7 @@ def _verdict(result, name, config):
             return "fail"
         if runners and (not checks.consistent(inventory, runners[0]) or inventory["failed"]):
             return "fail"
-        if "inventory" in spec and acceptance.inventory_error(spec["inventory"], inventory):
+        if acceptance.check_error(spec, actual, config):
             return "fail"
         if actual["status"] != "pass" or actual["exit_code"] != 0:
             return "fail"
@@ -143,11 +168,13 @@ def _verdict(result, name, config):
 
 def verify(registry, task_id, owner, generation, *, only=None, local=False):
     row = life.state(registry.db, task_id)
-    before, config, _, layers = _capture(registry, task_id, life.bound_proof)
+    grouped = row["details"]["proposal"].get("execution_v1")
+    tree = [] if grouped else None
+    before, config, _, layers = _capture(registry, task_id, lambda r: life.bound_proof(r, tree=tree))
     key = uuid4().hex
     name = "local" if local else "partial" if only is not None else "full"
     event = dict(verification_id=key, name=name, config=before["config"], layers=layers)
-    pins = inventory_pins(config["steps"])
+    pins = check_pins(config)
     if pins:
         event["inventory_pins"] = pins
     with life.guard(registry, task_id, owner, generation, kind="check_started", details=event,
@@ -156,6 +183,8 @@ def verify(registry, task_id, owner, generation, *, only=None, local=False):
         if layers != _current_layers(db, row):
             raise ValueError("verification settings changed before check")
         dispatch.require_idle(db, task_id)
+        if grouped:
+            dispatch._check_settled_batch(db, task_id, Path(row["path"]), tree)
         no_check(db, run)
         if pins:
             life.protect_acceptance(db, row)
@@ -196,7 +225,39 @@ def verify(registry, task_id, owner, generation, *, only=None, local=False):
         return redact(result)
 
 
+def _accept_position(registry, row, step, item_id):
+    if row["mode"] == "quick":
+        return 1
+    db, task_id = registry.db, row["task_id"]
+    requirements = life.requirements(registry, task_id)
+    # Before execution policies, a fixer could be the original planned writer.
+    # Grandfather only a journaled completion, never another reservation.
+    if (requirements["verified"] and "execution" not in requirements
+            and not row["details"]["proposal"].get("execution_v1")):
+        job = db.execute("""SELECT a.*, i.position FROM work_items i JOIN agents a
+            ON a.work_item_id=i.id AND a.step_id=i.step_id AND a.task_id=i.task_id AND a.attempt=i.attempt
+            WHERE i.task_id=? AND i.step_id=? AND i.id=? AND i.status='completed' AND i.accepted_at IS NULL
+            AND a.role='fixer' AND a.status='completed'""", (task_id, step["id"], item_id)).fetchone()
+        if job:
+            details = json.loads(job["details"])
+            start, intent = routing._event(db, task_id, "dispatch_pending", job["request_id"])
+            end, result = routing._event(db, task_id, "agent_result", job["request_id"])
+            if (start >= end or intent.get("role") != "fixer" or intent.get("item_id") != item_id
+                    or intent.get("agent_id") != job["id"] or result.get("agent_id") != job["id"]
+                    or result.get("status") != "completed" or details.get("result") != "completed"
+                    or details.get("problems") != [] or "disposition" in details):
+                raise ValueError("missing historical fixer completion")
+            if requirements.get("routing_v1"):
+                routing.validate_job(db, job, details, requirements["routing_v1"])
+            return job["position"]
+    return dispatch.require_implementation(db, step["id"], item_id)
+
+
 def accept(registry, task_id, owner, generation, *, item_id, reason):
+    group = execution.for_item(registry.db, task_id, item_id)
+    if group:
+        return accept_group(registry, task_id, owner, generation, group_id=group["group_id"],
+                            reason=reason, item_id=item_id)
     row = life.state(registry.db, task_id)
     tree = []
     proof = snapshot(registry, task_id, tree)
@@ -212,15 +273,97 @@ def accept(registry, task_id, owner, generation, *, item_id, reason):
         usage.require_routes(registry, task_id, item_id=item_id)
         from . import workflow
         workflow.require_findings(db, task_id, proof)
-        position = db.execute("SELECT position FROM work_items WHERE task_id=? AND id=?",
-                              (task_id, item_id)).fetchone()[0]
+        position = _accept_position(registry, row, step, item_id)
         event["verification_id"] = require_green(registry, proof, gate=True, position=position)
-        changed = db.execute("""UPDATE work_items SET status='accepted',accepted_at=?,details=?
+        _accept_item(db, task_id, step, item_id, event, time.time())
+        return event
+
+
+def _accept_item(db, task_id, step, item_id, event, accepted_at):
+    changed = db.execute("""UPDATE work_items SET status='accepted',accepted_at=?,details=?
             WHERE task_id=? AND step_id=? AND id=? AND status='completed' AND accepted_at IS NULL
             AND EXISTS (SELECT 1 FROM agents WHERE work_item_id=? AND step_id=? AND status='completed')""",
-            (time.time(), safe_json(event), task_id, step["id"], item_id, item_id, step["id"]))
-        if not changed.rowcount:
-            raise ValueError("expected completed unaccepted item")
+            (accepted_at, safe_json(event), task_id, step["id"], item_id, item_id, step["id"]))
+    if not changed.rowcount:
+        raise ValueError("expected completed unaccepted item")
+
+
+def accept_group(registry, task_id, owner, generation, *, group_id, reason, item_id=None):
+    """Accept one verified group, optionally collecting legacy per-item decisions first."""
+    from . import workflow
+
+    db = registry.db
+    row = life.state(db, task_id)
+    group = execution.group(db, task_id, group_id)
+    members = group["members"]
+    ids = [m["item_id"] for m in members]
+    if item_id is not None and item_id not in ids:
+        raise ValueError("item outside execution group")
+    tree = []
+    proof = snapshot(registry, task_id, tree)
+    latest = db.execute("SELECT id FROM verifications WHERE task_id=? ORDER BY rowid DESC LIMIT 1",
+                        (task_id,)).fetchone()
+    if not latest:
+        raise ValueError("fresh full parent verification required")
+    decisions = {v[0] for v in db.execute("""SELECT json_extract(details,'$.item_id') FROM events
+        WHERE task_id=? AND kind='group_decision_v1' AND json_extract(details,'$.group_id')=?
+        AND json_extract(details,'$.verification_id')=?""", (task_id, group_id, latest[0]))}
+    complete = item_id is None or set(ids) <= decisions | {item_id}
+    event = dict(group_id=group_id, item_ids=ids, reason=life._text(reason), verification_id=latest[0],
+                 collective=group["collective"], fingerprint=proof["fingerprint"], accepted=complete)
+    if item_id is not None and not complete:
+        event["item_id"] = item_id
+    if group["collective"]:
+        event["attribution"] = group["attribution"]
+    kind = "accepted" if complete else "group_decision_v1"
+    with life.guard(registry, task_id, owner, generation, kind=kind, details=event,
+                    capture=True, expected_fingerprint=proof["fingerprint"]) as (db, _):
+        unchanged(db, row)
+        dispatch.require_idle(db, task_id)
+        step = dispatch.active(db, task_id)
+        requirements = life.requirements(registry, task_id)
+        if (step["name"] != "4" or step["id"] != group["step_id"] or group["plan_id"] != proof["plan_id"]
+                or group["policy"] != requirements.get("execution")):
+            raise ValueError("stale execution group")
+        workflow._approved_plan(registry, row)
+        execution.protect(members, settings.protected_paths(registry, row))
+        if group["mode"] == "isolated":
+            from .integration import result
+            result(db, task_id, group_id)
+            if proof["config"] != group["worktree"]["config"]:
+                raise ValueError("isolated verification configuration changed")
+        ready = {i["item_id"] for i in dispatch.ready(registry, task_id, tree) if i["status"] == "completed"}
+        for member in members:
+            job = db.execute("SELECT * FROM agents WHERE task_id=? AND id=?",
+                             (task_id, member["agent_id"])).fetchone()
+            if (member["item_id"] not in ready or not job or job["status"] != "completed"
+                    or job["work_item_id"] != member["item_id"] or job["request_id"] != member["request_id"]):
+                raise ValueError("expected completed unaccepted group")
+            details = json.loads(job["details"])
+            if details.get("execution_group_v1") != group_id or details.get("problems") or "disposition" in details:
+                raise ValueError("unresolved group evidence")
+            routing.validate_job(db, job, details, requirements["routing_v1"])
+            dispatch.group_completion(db, job, details)
+            # Every completed repair contributes to the replayed tree, even
+            # when a later repair supersedes it. Discarded attempts earn no credit.
+            repairs = db.execute("""SELECT * FROM agents WHERE task_id=? AND work_item_id=?
+                AND id!=? AND status='completed'""", (task_id, member["item_id"], member["agent_id"]))
+            for repair in repairs:
+                evidence = json.loads(repair["details"])
+                if repair["role"] != "fixer" or evidence.get("fix_group") != group_id:
+                    raise ValueError("changed repair group binding")
+                routing.validate_job(db, repair, evidence, requirements["routing_v1"])
+                dispatch.group_completion(db, repair, evidence)
+        usage.require_routes(registry, task_id)
+        workflow.require_findings(db, task_id, proof)
+        positions = [m["number"] for m in members]
+        if require_green(registry, proof, gate=True, position=positions) != latest[0]:
+            raise ValueError("verification superseded during group decision")
+        if complete:
+            accepted_at = time.time()
+            for key in ids:
+                _accept_item(db, task_id, step, key, event, accepted_at)
+            return dict(event, ready=[i["number"] for i in dispatch.ready(registry, task_id, tree)])
         return event
 
 

@@ -78,16 +78,25 @@ ap recovery "$id"
 ap requirements "$id"
 ```
 
+For planned work choose `--strategy auto` (default), `shared`, `isolated`
+or `sequential` at creation. See [Step 4 groups](workflow.md#step-4-groups)
+before choosing `--collective-acceptance` or `--require-isolation`. Inspect
+`ap execution "$id"` for the policy, latest group, attribution, outstanding
+changes and mandatory checks. Follow the recorded group across restarts.
+
 Default mode is full and default review policy is strict. Keep the parent
 on Astra. Obtain explicit task-specific permission for delegation, auto
 runtime, private inputs and every transfer to a provider. Use the existing
 grant within its scope. Every launch, retry and fallback uses
 `runtimeMode: auto`. Host policies can still prompt. Never auto-approve a
-request or change host settings to avoid a prompt. Before dispatching an
-OpenCode reader, prepare the changed-file list and scoped, sanitized
-evidence as described in roles.md. Require native Read, Glob and Grep
-only within the checkout, no shell or command execution, and a partial
-result if evidence is insufficient. Read roles.md before choosing
+request or change host settings to avoid a prompt. For every reviewer,
+including plan lenses, forward the exact parent-prepared `launch.task`
+from dispatch. Prefer direct delivery. If T3 accepts only literal task
+strings and cannot insert the exact JSON, use the
+[dedicated child protocol](roles.md#review-packets). No reviewer shell.
+The only permitted tool use is [bounded retrieval](roles.md#truncated-external-review)
+of a marked, truncated external review message. Bind its IDs at launch.
+Follow the receipt rules for both methods. Read roles.md before choosing
 `new --routes` or `new --routes-file PATH --route-source REF`. Use `new --benchmark` for fixed benchmarks.
 Workflow eval and benchmark runs lock default routes. No override or
 fallback applies. Do not change roles or budgets on takeover.
@@ -157,6 +166,9 @@ remaining directory is unowned and blocks reinstallation. Inspect and
 preserve those files separately before retrying. Never force a replacement.
 
 Before rollback stop work and verify compatibility with every active
-profile. Finish protected tasks with a compatible release or leave the
-profile untouched. A release pointer change never restores the registry,
+profile. The installer refuses rollback while any task holds an execution
+group lease, including paused and expired reservations. It checks the
+default product root. Add `--registry-home "$product"` for **each** custom
+`--home`. Keep the current release until those tasks are closed.
+A release pointer change never restores the registry,
 artifacts or source. Preserve a consistent offline copy as in recovery.md.

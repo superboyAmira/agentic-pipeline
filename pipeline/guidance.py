@@ -12,10 +12,11 @@ import subprocess
 import sys
 import time
 
-from . import batch, budgets, dispatch, lifecycle as life, recovery, reviews, t3, usage, verification, workflow
+from . import (analytics, batch, budgets, dispatch, integration, lifecycle as life, recovery, review_packet,
+               reviews, t3, usage, verification, workflow)
 from .artifacts import read_artifact
 from .privacy import redact
-from .registry import Registry, SCHEMA_VERSION, validate_profile
+from .registry import Registry, SCHEMA_VERSION, active_slots, validate_profile
 
 VIEWS = ("compact", "normal", "diagnostic")
 _THRESHOLDS = ((90, "checkpoint_before_compaction"), (85, "checkpoint_now"),
@@ -235,7 +236,7 @@ def occupancy(measurement, session, window, now):
 
 def _budget(db, task, limits, now, balance):
     count = db.execute("SELECT count(*) FROM agents WHERE task_id=?", (task["id"],)).fetchone()[0]
-    parallel = len(dispatch.outstanding(db, task["id"]))
+    parallel = len(active_slots(db, task["id"]))
     seconds = budgets.time_left(task["created_at"], limits["max_seconds"], now)
     return dict(agents=max(0, limits["max_agents"]-count), parallel=max(0, limits["max_parallel"]-parallel),
                 max_retries=limits["max_retries"],
@@ -249,22 +250,19 @@ _BRIEFS = {
     "implementer": "Complete this item within the listed files and report changes, checks and blockers.",
     "fixer": "Repair the confirmed defects in this item within the listed files and report regression checks.",
     "bootstrap": "Identify missing mandatory checks and propose a safe verification baseline.",
-    "plan-review": "Check the current plan independently against the assigned lens.",
-    "testing": "Identify missing regression tests and unverified acceptance criteria.",
-    "implementation": "Check behavior and integration against the approved requirements.",
-    "quality": "Check correctness, maintainability and regressions in the current comparison.",
-    "documentation": "Check that documented behavior matches the current implementation.",
-    "simplification": "Identify needless complexity and separate cosmetic suggestions.",
-    "smells": "Inspect the current comparison for code smells and actionable risks.",
-    "external-review": "Independently review the current comparison and unresolved risks.",
+    **review_packet.OBJECTIVES,
 }
 
 
-def _dispatch(db, result, step, role, before, **fields):
+def _dispatch(db, row, result, step, role, before, **fields):
     budget = result["remaining"]
     item = fields.get("item_id")
-    _, _, attempts = dispatch.attempt_history(db, step["id"], role, item, before,
-                                              lens=fields.get("lens"), plan=fields.get("plan_id"))
+    prior, lens, attempts = dispatch.attempt_history(db, row, step["id"], role, item, before,
+                                                    lens=fields.get("lens"), plan=fields.get("plan_id"))
+    if role in review_packet.OBJECTIVES and "review_context_v1" in before:
+        missing = review_packet.amendment(db, prior, before, lens)
+        fields["review_packet_v1"] = dict(mode="packet-only", tools=[], missing=missing,
+                                          max_bytes=review_packet.MAX_BYTES if missing else review_packet.INITIAL_BYTES)
     budget["retries"] = max(0, budget["max_retries"] - max(0, attempts-1))
     if not budgets.retry_allowed(attempts, budget["max_retries"]):
         return "checkpoint_budget_exhausted"
@@ -297,6 +295,22 @@ def _action(registry, row, result, now, source):
         return "restore_recorded_plan"
     if row["run_status"] in ("running", "awaiting_bind") and row["expires_at"] <= now:
         return "confirm_owner_stopped"
+    permission = db.execute("""SELECT request_id,t3_task_id FROM agents WHERE task_id=?
+        AND status IN ('dispatch_pending','running') AND json_extract(details,'$.review_permission_v1') IS NOT NULL
+        AND json_extract(details,'$.cancel_requested_v1') IS NULL ORDER BY rowid LIMIT 1""", (task_id,)).fetchone()
+    if permission:
+        result.update(request_id=permission["request_id"], taskId=permission["t3_task_id"])
+        return "task_cancel"
+    execution = result["execution"]
+    group = execution["group"]
+    if group and group["state"] == "ambiguous":
+        result["request_id"] = next(k for k, state in group["submissions"].items() if state == "ambiguous")
+        return "reconcile"
+    if group and group["state"] in ("reserved", "running") and row["run_status"] == "running":
+        for request, state in group["submissions"].items():
+            if state == "unsent" and group["run_id"] == row["run_id"]:
+                result.update(group_id=group["group_id"], request_id=request)
+                return "begin-submission"
     if job := recovery.unresolved(db, task_id).fetchone():
         result["request_id"] = job["request_id"]
         return "reconcile"
@@ -311,13 +325,23 @@ def _action(registry, row, result, now, source):
         current = life.bound_proof(row, tree=tree)
     except ValueError:
         return "restore_recorded_workspace"
-    if current["fingerprint"] != row["workspace"]["fingerprint"]:
+    pending = integration.pending(db, task_id, current) if group else None
+    if pending:
+        result.update(group_id=pending["group_id"], integration=pending)
+        if pending["state"] == "intermediate":
+            return "inspect_integration"
+    if current["fingerprint"] != row["workspace"]["fingerprint"] and not (
+            pending and pending["state"] == "applied" and not paused):
         return "reconcile_changes"
     if paused:
         return "resume"
     if job := recovery._pending_results(db, task_id).fetchone():
         result["request_id"] = job["request_id"]
+        if outcome := review_packet.outcome(db, dict(job, task_id=task_id)):
+            result["coverage"]["incomplete_review"] = outcome
         return recovery._result_action(registry, task_id, job, source)
+    if pending:
+        return "integrate"
     if finding := db.execute("""SELECT id,status FROM findings WHERE task_id=?
             AND status IN ('open','confirmed') ORDER BY status='open' DESC,rowid LIMIT 1""", (task_id,)).fetchone():
         result["finding_id"] = finding["id"]
@@ -352,15 +376,20 @@ def _action(registry, row, result, now, source):
         ready = dispatch.ready(registry, task_id, tree)
         if not ready:
             return "inspect_batch"
-        item = ready[0]
+        item = next((i for i in ready if i["role"] == "fixer" and i["status"] == "retry"), ready[0])
         if item["status"] not in ("pending", "completed", "retry"):
             return "inspect_batch"
         if item["status"] != "completed":
             if row["mode"] != "quick" or item["status"] != "pending":
                 if not item["files"]:
                     return "confirm_writer_scope"
-                return _dispatch(db, result, active, item["role"], tree,
-                                 item_id=item["item_id"], files=item["files"])
+                action = _dispatch(db, row, result, active, item["role"], tree,
+                                   item_id=item["item_id"], files=item["files"])
+                if (action == "dispatch" and item["role"] == "implementer"
+                        and row["mode"] != "quick" and life.requirements(registry, task_id).get("execution")):
+                    result["brief"]["command"] = "preview-group"
+                    return "preview-group"
+                return action
             if not db.execute("SELECT 1 FROM verifications WHERE task_id=?", (task_id,)).fetchone():
                 return "inspect_quick_fix"
     proof = None
@@ -375,11 +404,18 @@ def _action(registry, row, result, now, source):
         criteria = json.loads(read_artifact(registry, artifact))["acceptance"]["criteria"]
         result["coverage"]["unverified"] = [c["id"] for c in criteria if c["status"] != "verified"]
         workflow.require_findings(db, task_id, proof)
+        accepting = name == "4" and result["incomplete"] and item["status"] == "completed"
+        grouped = accepting and group and group["state"] in ("settled", "integrated")
+        positions = group["positions"] if grouped else [item["number"]] if accepting else []
         if (name == "4" or name == order[-1]) and any(
                 c["critical"] and c["status"] != "verified" and
-                (name != "4" or not result["incomplete"] or c["item"] in (None, item["number"]))
+                (name != "4" or not result["incomplete"] or c["item"] is None or c["item"] in positions)
                 for c in criteria):
             return "resolve_acceptance"
+        if grouped:
+            usage.require_routes(registry, task_id, source=source)
+            result["group_id"] = group["group_id"]
+            return "accept-group"
     if name == "4" and result["incomplete"] and item["status"] == "completed":
         usage.require_routes(registry, task_id, item_id=item["item_id"], source=source)
         result["item_id"] = item["item_id"]
@@ -415,7 +451,7 @@ def _action(registry, row, result, now, source):
             fields = dict(lens=lens, plan_id=proof["plan_id"]) if lens else {}
             if name in workflow.REVIEWS:
                 fields["index_id"] = json.loads(active["details"])["index"]["artifact_id"]
-            return _dispatch(db, result, active, role, inputs, **fields)
+            return _dispatch(db, row, result, active, role, inputs, **fields)
         if name == "3":
             try:
                 workflow._approved_plan(registry, row)
@@ -461,6 +497,7 @@ def next_action(registry, task_id, *, view="normal", context=None, window=None):
     result["stalled"] = row["run_status"] in ("running", "awaiting_bind") and row["expires_at"] <= now
     try:
         result["review_policy"] = reviews.selected(registry, row) or {"level": "strict"}
+        result["execution"] = analytics.execution(registry, task_id)
         result["next_action"] = _action(registry, row, result, now, source)
     except (ValueError, OSError) as exc:
         result.update(next_action="inspect_blocker", stalled=True)

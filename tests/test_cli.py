@@ -6,10 +6,11 @@ from unittest.mock import patch
 
 from pipeline import cli, dispatch
 from tests.test_dispatch import PipelineFixture
+from tests.test_integration import IsolatedFixture
 from tests.test_t3 import capabilities, settled, task
 
 
-class CliTests(PipelineFixture):
+class CommandFixture(PipelineFixture):
     def command(self, *argv, code=0, profile="personal", home=None):
         out, err = StringIO(), StringIO()
         with redirect_stdout(out), redirect_stderr(err):
@@ -17,6 +18,203 @@ class CliTests(PipelineFixture):
         self.assertEqual(result, code, (argv, out.getvalue(), err.getvalue()))
         self.assertEqual((out if code == 2 else err).getvalue(), "")
         return json.loads((err if code == 2 else out).getvalue())
+
+    def receipt(self, request, host, *options, **fields):
+        with patch("sys.stdin", StringIO(json.dumps(dict(host=host, **fields)))):
+            return self.command("receipt", *self.flags, "--request-id", request, *options)
+
+
+class GroupCliTests(CommandFixture, IsolatedFixture):
+    def test_isolated_native_launch_capture_integration_and_gate(self):
+        self.start(environment_id="local")
+        self.evidence["probe"]["status"]["environmentId"] = "local"
+        options = ("--host-workspace", self.root, "--capabilities", json.dumps(self.catalog),
+                   "--worktree", json.dumps(self.evidence))
+        preview = self.command("preview-group", self.task, *options)
+        self.assertEqual(preview["mode"], "isolated")
+        with patch("sys.stdin", StringIO(json.dumps(preview))):
+            group = self.command("reserve-group", *self.flags, *options, "--preview", "-")
+        key = ("--group-id", group["group_id"])
+        hosts = []
+        for i, job in enumerate(group["requests"]):
+            request = job["request_id"]
+            name = f"writer-{i}"
+            start = self.command("begin-submission", *self.flags, *key, "--request-id", request)
+            self.assertEqual(start["launch"]["isolation"], "worktree")
+            child = self.checkout(name)
+            host = dict(taskId=name, childThreadId=name, childRunId=name + "-run", status="running",
+                        environmentId="local", clientRequestId=request, checkout=self.native(name, child, "running"))
+            self.assertIn("patch_start_v1", self.receipt(request, host, "--status", "running"))
+            (child / start["files"][0]).write_text(name)
+            hosts.append(host)
+        for job, host in zip(group["requests"], hosts):
+            host.update(settled())
+            host["checkout"]["recentRuns"][0]["status"] = "completed"
+            target = job["launch"]["target"]
+            result = self.receipt(job["request_id"], host, summary="implemented",
+                                  observed=dict(target, executedModel=target["model"]))
+            self.assertIn("individual_patch_v1", result)
+        self.assertEqual(self.command("next", self.task)["next_action"], "integrate")
+        self.assertTrue(self.command("integrate", *self.flags, *key)["green"])
+        self.assertEqual(self.command("next", self.task)["next_action"], "accept-group")
+        self.assertEqual(self.command("accept-group", *self.flags, *key, "--reason", "checked")["ready"], [3])
+        phases = self.command("stats", self.task)["tasks"][0]["operations"]["phases"]
+        for phase, count in (("integration", 1), ("preparation", 2), ("verification", 1)):
+            self.assertEqual(phases[phase]["measured"], count)
+            self.assertGreaterEqual(phases[phase]["seconds"], 0)
+            self.assertEqual({r["group_id"] for r in phases[phase]["intervals"]}, {group["group_id"]})
+
+
+class CliTests(CommandFixture):
+    def test_explicit_review_context_cli_with_exact_json_and_retry(self):
+        self.run_task("review-only")
+        (self.root / "change").write_text("new\n")
+        self.command("verify", *self.flags)
+        self.step("5")
+        self.command("review-index", *self.flags)
+        args = ("dispatch", *self.flags, "--host-workspace", self.root,
+                "--capabilities", json.dumps(capabilities()), "--role", "testing", "--review-context")
+        ranges = '[{"path":"source","first":1,"last":1}]'
+        for raw in ("null", "[]", "{}", "not-json", ranges.replace('"last"', '"first":2,"last"'),
+                    ranges.replace('"last":1', '"last":false'), ranges.replace("source", ".llm/verify.json")):
+            self.command(*args, raw, code=2)
+        self.command(*args, ranges, "--review-context", ranges, code=2)
+        self.assertEqual(self.command("agents", self.task), [])
+        first = self.command(*args, ranges)
+        body = json.loads(first["launch"]["task"])
+        self.assertEqual(body["sections"]["excerpts"], [dict(path="source", first=1, last=1, text="base\n")])
+        self.assertEqual(first["files"], [])
+        self.assertEqual(first["launch"]["interactionMode"], "plan")
+        self.assertEqual(body["reply"]["tools"], [])
+        request = first["request_id"]
+        host = settled(taskId="host", clientRequestId=request, childThreadId="child", childRunId="run")
+        target = first["launch"]["target"]
+        reply = dict(body["reply"], missing=["context"], summary="Need the original loader definition.")
+        result = self.receipt(request, host, summary=json.dumps(reply), observed=dict(target, executedModel=target["model"]))
+        self.assertEqual(result["status"], "partial")
+        self.command("discard", *self.flags, "--request-id", request, "--reason", "inspect dependency")
+        retry = self.command(*args, ranges)
+        self.assertEqual(retry["attempt"], 2)
+        self.assertEqual(json.loads(retry["launch"]["task"])["requested"], ["context"])
+
+    def test_shared_strategy_typed_settlement_and_sequential_barrier(self):
+        plan = task(1, "source") + task(2, "two") + task(3, "next", "1, 2")
+        new = ("new", self.root, "--owner", "one", "--goal", "group", "--plan", plan,
+               "--mode", "from-plan", "--strategy", "shared")
+        self.command(*new, "--require-isolation", code=2)
+        self.command(*new, "--collective-acceptance")
+        self.decision("plan")
+        self.step("4")
+        self.assertEqual(self.command("next", self.task)["next_action"], "preview-group")
+        args = ("--host-workspace", self.root, "--capabilities", json.dumps(capabilities()))
+        preview = self.command("preview-group", self.task, *args)
+        self.assertEqual(preview["mode"], "shared")
+        self.command("reserve-group", *self.flags, *args, "--preview", "{}", code=2)
+        self.assertEqual(self.command("agents", self.task), [])
+        group = self.command("reserve-group", *self.flags, *args, "--preview", json.dumps(preview))
+        key = ("--group-id", group["group_id"])
+        jobs = group["requests"]
+        for i, job in enumerate(jobs):
+            request = job["request_id"]
+            hint = self.command("next", self.task)
+            self.assertEqual((hint["next_action"], hint["request_id"]), ("begin-submission", request))
+            launch = self.command("begin-submission", *self.flags, *key, "--request-id", request)["launch"]
+            self.assertEqual(launch["runtimeMode"], "auto")
+            self.assertEqual(self.command("recovery", self.task)["execution"]["group"]["state"], "ambiguous")
+            self.assertEqual(self.command("next", self.task)["request_id"], request)
+            self.command("begin-submission", *self.flags, *key, "--request-id", request, code=2)
+            self.receipt(request, dict(taskId=f"host-{i}", clientRequestId=request), "--status", "running")
+            (self.root / job["files"][0]).write_text(f"edited {i}")
+        self.assertEqual(self.command("execution", self.task)["required_checks"], ["test"])
+        for i, job in enumerate(jobs):
+            target = job["launch"]["target"]
+            host = settled(taskId=f"host-{i}", clientRequestId=job["request_id"],
+                           childThreadId=f"thread-{i}", childRunId=f"run-{i}")
+            self.assertEqual(self.receipt(job["request_id"], host, summary="inspected",
+                             observed=dict(target, executedModel=target["model"]))["status"], "completed")
+        self.assertEqual(self.command("status", self.task)["execution"]["group"]["attribution"], "collective")
+        self.command("accept-group", *self.flags, *key, "--reason", "too soon", code=2)
+        self.assertTrue(self.command("verify", *self.flags)["green"])
+        self.assertEqual(self.command("accept-group", *self.flags, *key, "--reason", "green")["ready"], [3])
+        decision = self.command("preview-group", self.task, *args)
+        self.assertEqual((decision["mode"], decision["reason"]), ("sequential", "one ready item"))
+
+    def test_review_permission_and_cancellation_never_credit_a_review(self):
+        self.run_task("full")
+        for name in ("0", "1", "2"):
+            self.step(name)
+            if name == "2":
+                self.command("plan", *self.flags, "--plan", task(1, "source"))
+            self.command("verify", *self.flags)
+            self.end(name)
+        self.step("3")
+        args = ("dispatch", *self.flags, "--host-workspace", self.root, "--capabilities", json.dumps(capabilities()),
+                "--role", "plan-review", "--lens", "scope")
+        job = self.command(*args)
+        request = job["request_id"]
+        self.assertIn("No tools", json.loads(job["launch"]["task"])["rules"])
+        host = dict(taskId="review", childThreadId="child", childRunId="run", clientRequestId=request)
+        self.receipt(request, dict(host, status="running"), "--status", "running")
+        self.assertEqual(self.receipt(request, dict(host, status="waiting", hasPendingApproval=True))
+                         ["next_action"], "task_cancel")
+        self.receipt(request, dict(taskId="review", status="cancel_requested"))
+        self.assertEqual(self.command("next", self.task)["next_action"], "reconcile")
+        self.assertIn("disposition", self.receipt(request, settled("cancelled", **host)))
+        second = self.command(*args)
+        self.assertNotEqual(second["request_id"], request)
+        self.assertEqual(second["attempt"], 2)
+        self.assertEqual(self.command("stats", self.task)["tasks"][0]["operations"]["reviewers"]
+                         ["open_reservations"], 1)
+        for attempt, missing in ((second, ["context"]), (None, [])):
+            if attempt is None:
+                attempt = self.command(*args)
+                self.assertTrue(attempt["review_packet_v1"]["expanded"])
+            request = attempt["request_id"]
+            reply = json.loads(attempt["launch"]["task"])["reply"]
+            target = attempt["launch"]["target"]
+            native = settled(taskId=request + "-host", childThreadId=request + "-thread",
+                             childRunId=request + "-run", clientRequestId=request)
+            result = self.receipt(request, native, summary=json.dumps(dict(reply, missing=missing,
+                                  summary="Checked plan scope and changes")),
+                                  observed=dict(target, executedModel=target["model"]))
+            if missing:
+                self.assertEqual(result["status"], "partial")
+                self.command("discard", *self.flags, "--request-id", request, "--reason", "need context")
+            else:
+                self.assertEqual(result["status"], "completed")
+                self.assertTrue(result["review_result_v1"]["complete"])
+
+    def launch_singleton(self):
+        self.assertEqual(self.command("next", self.task)["next_action"], "preview-group")
+        options = ("--host-workspace", self.root, "--capabilities", json.dumps(capabilities()))
+        preview = self.command("preview-group", self.task, *options)
+        self.assertEqual(preview["mode"], "sequential")
+        group = self.command("reserve-group", *self.flags, *options, "--preview", json.dumps(preview))
+        job, = group["requests"]
+        request = job["request_id"]
+        start = self.command("begin-submission", *self.flags, "--group-id", group["group_id"],
+                             "--request-id", request)
+        self.assertEqual(start["launch"]["runtimeMode"], "auto")
+        self.receipt(request, self.writer_ids(job), "--status", "running")
+        return job
+
+    def test_native_partial_keeps_changes_pending_until_disposition(self):
+        self.run_task("from-plan", plan=task(1, "source"))
+        self.decision("plan")
+        self.step("4")
+        job = self.launch_singleton()
+        request = job["request_id"]
+        target = job["launch"]["target"]
+        self.file.write_text("partial")
+        host = settled(**self.writer_ids(job))
+        result = self.receipt(request, host, "--status", "partial", "--settle", summary="incomplete",
+                              observed=dict(target, executedModel=target["model"]))
+        self.assertEqual(result["host_status"], "completed")
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(self.command("execution", self.task)["unresolved_changes"], [request])
+        self.command("discard", *self.flags, "--request-id", request, "--reason", "inspected")
+        self.assertEqual(self.command("execution", self.task)["unresolved_changes"], [])
+        self.assertEqual(self.file.read_text(), "partial")
 
     def test_typed_routes_and_isolated_suite_cli(self):
         with patch("sys.stdin", StringIO(json.dumps(capabilities()))):
@@ -269,11 +467,11 @@ class CliTests(PipelineFixture):
     def child(self, role, *options):
         job = self.command("dispatch", *self.flags, "--host-workspace", self.root, "--role", role, "--capabilities",
                            json.dumps(capabilities()), *options)
-        observed = job["launch"]["target"]
         self.assertEqual(job["launch"]["runtimeMode"], "auto")
-        self.command("record", *self.flags, "--request-id", job["request_id"], "--status", "completed",
-                     "--host", json.dumps(settled(taskId="host:" + job["request_id"])),
-                     "--observed", json.dumps(observed), "--summary", "Checked")
+        self.assertIn("review_packet_v1", job)
+        result = self.receipt(job["request_id"], **self.packet_receipt(job))
+        self.assertEqual(result["status"], "completed")
+        self.assertTrue(result["review_result_v1"]["complete"])
 
     def test_full_path_and_local_draft(self):
         self.setup_task("full")
@@ -296,8 +494,13 @@ class CliTests(PipelineFixture):
         self.finish("3")
         self.step("4")
         item = self.command("batch", self.task)[0]["item_id"]
-        self.child("implementer", "--item-id", item, "--file", "source")
-        self.command("verify", *self.flags)
+        job = self.launch_singleton()
+        self.assertEqual((job["item_id"], job["files"]), (item, ["source"]))
+        target = job["launch"]["target"]
+        result = self.receipt(job["request_id"], settled(**self.writer_ids(job)), summary="Checked",
+                              observed=dict(target, executedModel=target["model"]))
+        self.assertEqual(result["status"], "completed")
+        self.assertTrue(self.command("verify", *self.flags)["green"])
         self.command("accept", *self.flags, "--item-id", item, "--reason", "checked")
         self.finish("4")
         self.step("4.5")

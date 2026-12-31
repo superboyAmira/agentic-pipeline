@@ -11,6 +11,10 @@ from urllib.parse import urlsplit, urlunsplit
 GIT_TIMEOUT = 30
 
 
+class WorkspaceDrift(ValueError):
+    """A previously observed checkout or file changed."""
+
+
 def git_environment():
     """Keep inspection and nested check commands on the caller-selected checkout."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -63,6 +67,14 @@ def _remote(url: str) -> str | None:
 
 def file_content(mode: int, digest: bytes) -> bytes:
     return b"file:%o:" % stat.S_IMODE(mode) + digest
+
+
+def matches_blob(data: bytes, permissions: int, oid: bytes, mode: bytes) -> bool:
+    """Compare guarded regular-file bytes and owner execute bit to a Git tree entry."""
+    algorithm = "sha256" if len(oid) == 64 else "sha1"
+    blob = hashlib.new(algorithm, b"blob %d\0" % len(data), usedforsecurity=False)
+    blob.update(data)
+    return blob.hexdigest().encode() == oid and bool(permissions & stat.S_IXUSR) == (mode == b"100755")
 
 
 def writer_digest(index: bytes, content: bytes) -> str:
@@ -167,7 +179,7 @@ def inspect_workspace(path: Path, *, proof_only=False, tree=None) -> dict:
             status = _git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all")
         fingerprint, hidden = _fingerprint(root, head, branch, tree)
         if (root_id, common_id, git_dir_id) != tuple(_directory_id(p) for p in (root, common, admin)):
-            raise ValueError("workspace identity changed during inspection")
+            raise WorkspaceDrift("workspace identity changed during inspection")
         result = {
             "path": str(root), "common_dir": str(common), "root_id": root_id,
             "common_dir_id": common_id, "git_dir_id": git_dir_id,
@@ -293,7 +305,7 @@ def inspect_recorded(recorded: dict, *, proof_only=False, tree=None) -> dict:
     current = inspect_workspace(Path(recorded["path"]), proof_only=proof_only, tree=tree)
     keys = ("path", "root_id", "git_dir_id", "common_dir", "common_dir_id", "branch", "head")
     if any(current[key] != recorded.get(key) for key in keys):
-        raise ValueError("workspace identity or HEAD changed")
+        raise WorkspaceDrift("workspace identity or HEAD changed")
     return current
 
 
@@ -303,3 +315,43 @@ def reconcile_workspace(recorded: dict) -> dict:
     if current["fingerprint"] != recorded.get("fingerprint"):
         raise ValueError("recorded workspace has changed, reconciliation required")
     return current
+
+
+def inspect_linked_child(parent, path, branch, *, recorded=None, tree=None):
+    """Check native host metadata against both sides of a Git worktree link.
+
+    At binding the child must be clean. Later allow edits only in that same
+    checkout, on the originally reported branch and parent commit.
+    """
+    try:
+        root = Path(path)
+        source = Path(parent["path"])
+        marker = root / ".git"
+        if (not root.is_absolute() or str(root.resolve(strict=True)) != str(path)
+                or root.is_relative_to(source) or source.is_relative_to(root)
+                or not branch or branch == parent["branch"]
+                or not stat.S_ISREG(marker.lstat().st_mode)):
+            raise ValueError("expected separate canonical linked checkout")
+        if recorded is None:
+            current = inspect_workspace(root, tree=tree)
+            if current["dirty"]:
+                raise ValueError("dirty child at start")
+        else:
+            if recorded.get("path") != str(root):
+                raise ValueError("child checkout path changed")
+            current = inspect_recorded(recorded, proof_only=True, tree=tree)
+        if (current["branch"] != branch or current["head"] != parent["head"]
+                or current["root_id"] == parent["root_id"]
+                or current["git_dir_id"] in (parent["git_dir_id"], parent["common_dir_id"])
+                or any(current[k] != parent[k] for k in ("common_dir", "common_dir_id"))):
+            raise ValueError("child repository, branch or base mismatch")
+        admin = Path(_text(root, "rev-parse", "--absolute-git-dir"))
+        backlink = admin / "gitdir"
+        if (admin.parent != Path(parent["common_dir"]) / "worktrees"
+                or admin.resolve(strict=True) != admin or _directory_id(admin) != current["git_dir_id"]
+                or not stat.S_ISREG(backlink.lstat().st_mode)
+                or (admin / os.fsdecode(backlink.read_bytes().removesuffix(b"\n"))).resolve(strict=True) != marker):
+            raise ValueError("invalid linked checkout registration")
+        return current
+    except (OSError, RuntimeError, TypeError) as exc:
+        raise ValueError("missing or invalid linked checkout") from exc

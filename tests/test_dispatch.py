@@ -3,6 +3,8 @@ import json
 from unittest.mock import patch
 
 from pipeline import cli, dispatch, guidance, lifecycle as life, recovery, verification, workflow, workspace
+from pipeline.registry import active_slots, attempt_state, change_blockers
+from tests.legacy_execution import start_legacy
 from tests.test_lifecycle import Fixture
 from tests.test_t3 import capabilities, settled, task
 
@@ -45,14 +47,48 @@ class PipelineFixture(Fixture):
         return self.invoke(dispatch.reserve, role=role, capabilities=capabilities(),
                            item_id=item, files=files or [])
 
+    def packet_receipt(self, job):
+        request = job["request_id"]
+        target = job["launch"]["target"]
+        reply = json.loads(job["launch"]["task"])["reply"]
+        host = settled(taskId=request + ".host", clientRequestId=request, childThreadId=request + ".child",
+                       childRunId=request + ".run", changedFiles=[])
+        return dict(host=host, observed=dict(target, executedModel=target["model"]),
+                    summary=json.dumps(dict(reply, summary="Reviewed the supplied sections.")))
+
     def report(self, job, status="completed", host=None, **extra):
         request = job["request_id"]
+        if status == "completed" and "review_packet_v1" in job and "summary" not in extra:
+            params = dict(structured=True, **self.packet_receipt(job))
+            if host is not None:
+                params["host"] = {**settled(), **host}
+            return self.invoke(dispatch.record, request_id=request, status=status, **{**params, **extra})
         native = "completed" if status == "partial" else status
         receipt = {"status": "running"} if status == "running" else settled(native)
         receipt.update(host if host is not None else {"taskId": request + ".host"})
         params = dict(request_id=request, host=receipt,
                       status=status, observed=job["launch"]["target"], summary="inspected")
         return self.invoke(dispatch.record, **{**params, **extra})
+
+    def writer_ids(self, job):
+        request = job["request_id"]
+        return dict(clientRequestId=request, taskId=request + ".host",
+                    childThreadId=request + ".thread", childRunId=request + ".run")
+
+    def launch_group(self, *, attributed=False):
+        catalog = capabilities()
+        if attributed:
+            catalog["canAttributeChangedFiles"] = True
+        options = dict(capabilities=catalog, host_workspace=self.root)
+        preview = dispatch.preview_group(self.registry, self.task, **options)
+        group = self.invoke(dispatch.reserve_group, preview=preview, **options)
+        self.invoke(dispatch.submit_group, group_id=group["group_id"], submit=self.writer_ids)
+        return group["requests"]
+
+    def finish_writer(self, job, status="completed", *, adopt=False, **fields):
+        target = job["launch"]["target"]
+        return self.report(job, status, dict(self.writer_ids(job), **fields), adopt=adopt,
+                           settle=True, observed=dict(target, executedModel=target["model"]))
 
     def discard(self, job):
         return self.invoke(dispatch.discard, request_id=job["request_id"], reason="reviewed partial output")
@@ -64,6 +100,103 @@ class PipelineFixture(Fixture):
 
 
 class DispatchTests(PipelineFixture):
+    def test_native_fallback_proof_is_distinct_from_rejected_work(self):
+        routes = dict(approved=True, source="approval",
+                      roles={"implementer": dict(primary="astra", fallback="flash")})
+        job = self.quick(routes=routes)
+        target = job["launch"]["target"]
+        host = settled("failed", taskId="native", clientRequestId=job["request_id"], childThreadId="thread",
+                       childRunId="run", changedFiles=[], failureKind="provider", latestTerminalStatus="failed")
+        event = self.report(job, "failed", host, settle=True, observed=dict(target, executedModel=target["model"]))
+        self.assertIn("provider_failure_v1", event)
+        self.assertNotIn("rejection_v1", event)
+        self.assertFalse(active_slots(self.db, self.task))
+        self.assertFalse(attempt_state(self.db.execute("SELECT * FROM agents").fetchone()).creditable)
+
+    def test_native_partial_has_a_rejection_and_cannot_enable_fallback(self):
+        routes = dict(approved=True, source="approval",
+                      roles={"implementer": dict(primary="astra", fallback="flash")})
+        job = self.quick(routes=routes)
+        target = job["launch"]["target"]
+        host = settled(taskId="native", clientRequestId=job["request_id"],
+                       childThreadId="thread", childRunId="run", changedFiles=[],
+                       startedAt="2026-12-01T00:00:00Z", completedAt="2026-12-01T00:00:09Z")
+        event = self.report(job, "partial", host, settle=True, observed=dict(target, executedModel=target["model"]),
+                            metrics={"inputTokens": 7})
+        self.assertEqual(event["host_status"], "completed")
+        self.assertEqual(event["rejection_v1"], ["partial"])
+        self.assertEqual(tuple(self.db.execute("SELECT input_tokens,output_tokens,duration_s FROM usage").fetchone()),
+                         (7, None, 9))
+        self.assertNotIn("provider_failure_v1", event)
+        self.assertFalse(active_slots(self.db, self.task))
+        self.discard(job)
+        with self.assertRaisesRegex(ValueError, "provider failure"):
+            self.invoke(dispatch.reserve, role="implementer", capabilities=capabilities(), files=["source"],
+                        item_id=job["item_id"], fallback_for=job["request_id"])
+
+    def test_cancel_intent_then_late_success_and_replay(self):
+        job = self.quick()
+        ids = dict(taskId="native", clientRequestId=job["request_id"], childThreadId="thread", childRunId="run")
+        self.report(job, "running", ids)
+        intent = dict(taskId="native", status="cancel_requested")
+        request = dict(request_id=job["request_id"])
+        self.assertEqual(self.invoke(dispatch.record, host=intent, **request),
+                         self.invoke(dispatch.record, host=intent, **request))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM events WHERE kind='cancel_requested'").fetchone()[0], 1)
+        for host in (settled("cancelled", taskId="native"), dict(settled("cancelled", **ids), hasPendingChildRuns=True),
+                     dict(settled(**ids), childRunId="another"), dict(intent, taskId="another")):
+            with self.subTest(host=host), self.assertRaises(ValueError):
+                self.invoke(dispatch.record, host=host, **request)
+        self.assertEqual(len(active_slots(self.db, self.task)), 1)
+        self.assertFalse(self.db.execute("SELECT 1 FROM usage").fetchone())
+        route = job["launch"]["target"]
+        result = dict(request, host=settled(**ids), summary="done", observed=dict(route, executedModel=route["model"]))
+        event = self.invoke(dispatch.record, **result)
+        self.assertEqual(event["status"], "completed")
+        self.assertEqual(self.invoke(dispatch.record, **result), event)
+        self.assertFalse(active_slots(self.db, self.task))
+        self.assertIsNone(self.db.execute("SELECT accepted_at FROM work_items").fetchone()[0])
+        with self.assertRaises(ValueError):
+            self.invoke(dispatch.record, host=intent, **request)
+
+    def test_cancelled_writer_keeps_partial_changes_blocked(self):
+        job = self.quick()
+        self.file.write_text("partial")
+        host = settled("cancelled", taskId="native", clientRequestId=job["request_id"],
+                       childThreadId="thread", childRunId="run", changedFiles=["source"])
+        event = self.invoke(dispatch.record, host=host, request_id=job["request_id"], metrics={"outputTokens": 2})
+        self.assertEqual(event["host_status"], "cancelled")
+        self.assertFalse(active_slots(self.db, self.task))
+        writer, = change_blockers(self.db, self.task)
+        self.assertFalse(attempt_state(writer).creditable)
+        self.assertEqual(json.loads(writer["details"])["changed_files"][0][0], "source")
+        self.assertEqual(tuple(self.db.execute("SELECT input_tokens,output_tokens,duration_s FROM usage").fetchone()),
+                         (None, 2, None))
+        with self.assertRaises(ValueError):
+            dispatch.require_idle(self.db, self.task)
+        self.assertEqual(self.file.read_text(), "partial")
+
+    def test_three_interrupted_reviews_have_no_live_slots_or_credit(self):
+        self.run_task("review-only", budgets={"max_parallel": 3})
+        self.file.write_text("patch")
+        self.assertTrue(self.invoke(verification.verify)["green"])
+        self.begin("5")
+        self.invoke(verification.review_index)
+        jobs = [self.reserve(role) for role in dispatch.REVIEW["5"][:3]]
+        for index, job in enumerate(jobs):
+            host = settled("interrupted", taskId=f"t{index}", childThreadId=f"c{index}",
+                           childRunId=f"r{index}", clientRequestId=job["request_id"])
+            result = self.invoke(dispatch.record, host=host, request_id=job["request_id"],
+                                 observed=dict(job["launch"]["target"], executedModel="foreign"))
+            self.assertEqual(result["host_status"], "interrupted")
+            self.assertEqual(len(active_slots(self.db, self.task)), 2-index)
+            self.assertNotIn("reviewer_v1", result)
+        dispatch.require_idle(self.db, self.task)
+        self.assertFalse(any(attempt_state(job).creditable for job in self.db.execute("SELECT * FROM agents")))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM usage").fetchone()[0], 3)
+        with self.assertRaises(ValueError):
+            self.end("5")
+
     def quick(self, **kwargs):
         self.run_task(**kwargs)
         self.begin("4")
@@ -238,6 +371,7 @@ class DispatchTests(PipelineFixture):
         def legacy(registry, db, row, kind, details, current=None):
             if kind == "new":
                 details.pop("review_policy")
+                details["routing_v1"].pop("review_packet_v1")
             record(registry, db, row, kind, details, current)
 
         with patch.object(life, "_record", legacy):
@@ -483,15 +617,18 @@ class DispatchTests(PipelineFixture):
         self.invoke(verification.accept, item_id=job["item_id"], reason="checked retry")
 
     def test_discard_rejects_out_of_scope_fixer_edits_and_preserves_accepted_peer(self):
-        first, second = self.writer_items()
-        self.report(self.reserve(item=first))
-        self.report(self.reserve(item=second))
-        self.invoke(verification.verify)
-        self.invoke(verification.accept, item_id=first, reason="checked first")
+        self.writer_items()
+        first_job, = self.launch_group()
+        self.assertEqual(self.finish_writer(first_job)["status"], "completed")
+        self.assertTrue(self.invoke(verification.verify)["green"])
+        self.invoke(verification.accept, item_id=first_job["item_id"], reason="checked first")
+        second_job, = self.launch_group()
+        self.assertEqual(self.finish_writer(second_job)["status"], "completed")
+        second = second_job["item_id"]
         fix = self.reserve("fixer", second, ["two"])
         (self.root / "two").write_text("partial")
         self.file.write_text("outside")
-        self.assertIn("outside scope", self.report(fix, "partial")["problems"])
+        self.assertIn("outside scope", self.finish_writer(fix, "partial")["problems"])
         with self.assertRaisesRegex(ValueError, "out-of-scope"):
             self.discard(fix)
         self.assertEqual(self.file.read_text(), "outside")
@@ -509,12 +646,12 @@ class DispatchTests(PipelineFixture):
             self.reserve(files=["source`, `other"])
 
     def test_parallel_batch_dependencies_host_identity(self):
-        self.run_task("from-plan", plan=task(1, "source")+task(2, "two")+task(3, "three", "1, 2"),
-                      budgets={"max_parallel": 1})
+        start_legacy(self, "from-plan", plan=task(1, "source")+task(2, "two")+task(3, "three", "1, 2"),
+                     budgets={"max_parallel": 1})
         self.decision("plan")
         self.begin("4")
         first, second = dispatch.ready(self.registry, self.task)
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "scope outside plan Files block"):
             self.reserve(item=first["item_id"], files=["three"])
         a = self.reserve(item=first["item_id"])
         with self.assertRaisesRegex(ValueError, "parallel"):
@@ -527,19 +664,22 @@ class DispatchTests(PipelineFixture):
         self.report(b, host=dict(taskId="b"))
         self.assertEqual(len(dispatch.ready(self.registry, self.task)), 2)
 
-    def writer_items(self):
-        self.run_task("from-plan", plan=task(1, "source")+task(2, "two"))
+    def writer_items(self, *, legacy=False):
+        plan = task(1, "source")+task(2, "two")
+        if legacy:
+            start_legacy(self, "from-plan", plan=plan)
+        else:
+            self.run_task("from-plan", plan=plan)
         self.decision("plan")
         self.begin("4")
         return [item["item_id"] for item in dispatch.ready(self.registry, self.task)]
 
     def parallel_writers(self):
-        catalog = dict(capabilities(), canAttributeChangedFiles=True)
-        return [self.invoke(dispatch.reserve, role="implementer", item_id=item, capabilities=catalog)
-                for item in self.writer_items()]
+        self.writer_items()
+        return self.launch_group(attributed=True)
 
     def test_sequential_without_host_attribution(self):
-        first, second = self.writer_items()
+        first, second = self.writer_items(legacy=True)
         a = self.reserve(item=first)
         for catalog in (capabilities(), dict(capabilities(), canAttributeChangedFiles=True)):
             with self.assertRaisesRegex(ValueError, "host file attribution"):
@@ -549,8 +689,33 @@ class DispatchTests(PipelineFixture):
         self.file.write_text("changed a recently completed peer's file")
         self.assertIn("outside scope", self.report(b)["problems"])
 
-    def test_serial_writer_chain_rejects_unattributed_edits_and_preserves_accepted_peer(self):
+    def test_direct_planned_writer_with_discarded_repair_stays_scoped(self):
         first, second = self.writer_items()
+        # A direct writer already in flight when the policy began requiring groups.
+        previous = life.requirements(self.registry, self.task)
+        del previous["execution"]
+        with patch.object(life, "requirements", return_value=previous):
+            job = self.reserve(item=first)
+        self.assertEqual(self.report(job)["status"], "completed")
+        fix = self.reserve("fixer", first)
+        self.file.write_text("unfinished")
+        self.report(fix, "partial")
+        self.discard(fix)
+        self.assertEqual(guidance.next_action(self.registry, self.task)["brief"]["role"], "fixer")
+        with self.assertRaisesRegex(ValueError, "parallel batch"):
+            dispatch.preview_group(self.registry, self.task, capabilities=capabilities(), host_workspace=self.root)
+        with self.assertRaisesRegex(ValueError, "parallel batch"):
+            self.reserve(item=first)
+        retry = self.reserve("fixer", first)
+        self.file.write_text("finished")
+        self.assertEqual(self.report(retry)["status"], "completed")
+        self.invoke(verification.verify)
+        self.invoke(verification.accept, item_id=first, reason="checked")
+        next_job, = self.launch_group()
+        self.assertEqual(next_job["item_id"], second)
+
+    def test_serial_writer_chain_rejects_unattributed_edits_and_preserves_accepted_peer(self):
+        first, second = self.writer_items(legacy=True)
         a = self.reserve(item=first)
         self.file.write_text("first")
         self.report(a)
@@ -579,7 +744,7 @@ class DispatchTests(PipelineFixture):
         self.invoke(verification.accept, item_id=first, reason="checked")
 
     def test_reservation_rechecks_exact_snapshot_after_selection(self):
-        first, second = self.writer_items()
+        first, second = self.writer_items(legacy=True)
         self.report(self.reserve(item=first))
         select = dispatch.ready
 
@@ -597,14 +762,15 @@ class DispatchTests(PipelineFixture):
         self.file.write_text("one")
         (self.root / "two").write_text("second")
         for job, path in ((a, "source"), (b, "two")):
-            host = dict(taskId=job["request_id"], changedFiles=[path])
-            self.assertEqual(self.report(job, host=host)["status"], "completed")
+            self.assertEqual(self.finish_writer(job, changedFiles=[path])["status"], "completed")
         self.assertTrue(self.invoke(verification.verify)["green"])
-        for job in (a, b):
-            self.invoke(verification.accept, item_id=job["item_id"], reason="checked")
+        for job, complete in ((a, False), (b, True)):
+            result = self.invoke(verification.accept, item_id=job["item_id"], reason="checked")
+            self.assertIs(result["accepted"], complete)
 
     def test_unrelated_writer_waits_for_entire_parallel_batch_including_scoped_fixes(self):
-        self.run_task("from-plan", plan=task(1, "source")+task(2, "two")+task(3, "three"))
+        # Individual decisions used to survive a later verification of a peer.
+        start_legacy(self, "from-plan", plan=task(1, "source")+task(2, "two")+task(3, "three"))
         self.decision("plan")
         self.begin("4")
         a, b, c = [i["item_id"] for i in dispatch.ready(self.registry, self.task)]
@@ -637,14 +803,16 @@ class DispatchTests(PipelineFixture):
     def test_peer_write_without_host_evidence(self):
         a, _ = self.parallel_writers()
         (self.root / "two").write_text("change by wrong writer")
-        result = self.report(a, summary="changedFiles: []")
+        target = a["launch"]["target"]
+        result = self.report(a, host=self.writer_ids(a), summary="changedFiles: []", settle=True,
+                             observed=dict(target, executedModel=target["model"]))
         self.assertEqual(result["status"], "failed")
         self.assertIn("invalid host file attribution", result["problems"])
 
     def test_host_attributes_write_to_wrong_writer(self):
         a, _ = self.parallel_writers()
         (self.root / "two").write_text("change by wrong writer")
-        result = self.report(a, host=dict(taskId="a", changedFiles=["two"]))
+        result = self.finish_writer(a, changedFiles=["two"])
         self.assertEqual(result["status"], "failed")
         self.assertIn("invalid host file attribution", result["problems"])
 
@@ -652,9 +820,10 @@ class DispatchTests(PipelineFixture):
         a, b = self.parallel_writers()
         self.file.write_text("one")
         (self.root / "two").write_text("unattributed")
-        self.assertEqual(self.report(a, host=dict(taskId="a", changedFiles=["source"]))["status"], "completed")
-        result = self.report(b, host=dict(taskId="b", changedFiles=[]))
+        self.assertEqual(self.finish_writer(a, changedFiles=["source"])["status"], "completed")
+        result = self.finish_writer(b, changedFiles=[])
         self.assertEqual(result["status"], "failed")
+        self.assertIn("invalid host file attribution", result["problems"])
         self.assertIn(a["agent_id"], self.discard(b)["invalidated"])
         with self.assertRaisesRegex(ValueError, "outstanding"):
             self.invoke(verification.verify)
@@ -666,19 +835,23 @@ class DispatchTests(PipelineFixture):
     def test_changed_peer_digest_rejected(self):
         a, b = self.parallel_writers()
         self.file.write_text("one")
-        self.assertEqual(self.report(a, host=dict(taskId="a", changedFiles=["source"]))["status"], "completed")
+        self.assertEqual(self.finish_writer(a, changedFiles=["source"])["status"], "completed")
         self.file.write_text("tampered")
-        result = self.report(b, host=dict(taskId="b", changedFiles=[]))
+        result = self.finish_writer(b, changedFiles=[])
         self.assertIn("changed peer evidence", result["problems"])
 
     def test_duplicate_file_attribution_rejected(self):
         a, _ = self.parallel_writers()
         self.file.write_text("one")
-        result = self.report(a, host=dict(taskId="a", changedFiles=["source", "source"]))
+        result = self.finish_writer(a, changedFiles=["source", "source"])
         self.assertEqual(result["status"], "failed")
+        self.assertIn("changed inputs", result["problems"])
 
     def test_unattributed_change_before_acceptance_despite_green_check(self):
-        a, b = self.parallel_writers()
+        # Pre-policy verification could pass with edits outside the recorded deltas.
+        catalog = dict(capabilities(), canAttributeChangedFiles=True)
+        a, b = [self.invoke(dispatch.reserve, role="implementer", item_id=item, capabilities=catalog)
+                for item in self.writer_items(legacy=True)]
         self.file.write_text("one")
         (self.root / "two").write_text("second")
         for job, path in ((b, "two"), (a, "source")):
@@ -731,7 +904,8 @@ class DispatchTests(PipelineFixture):
         self.decision("plan")
         self.begin("4")
         item, = dispatch.ready(self.registry, self.task)
-        self.assertEqual(self.reserve(item=item["item_id"])["files"], ["source"])
+        job, = self.launch_group()
+        self.assertEqual((job["item_id"], job["files"]), (item["item_id"], ["source"]))
 
     def test_progress_and_retry_backoff_require_changed_evidence(self):
         job = self.quick(budgets={"max_retries": 4})

@@ -80,7 +80,8 @@ def freeze(mode, routes=None, benchmark=False):
             raise ValueError("expected explicit task route approval and source reference")
         targets, roles = resolve_profile({k: v for k, v in routes.items() if k not in ("approved", "source")})
         approval = dict(source=routes["source"], roles=sorted(routes["roles"]))
-    return dict(mode=mode, fixed=fixed, parent=targets["astra"], roles=roles, approval=approval)
+    return dict(mode=mode, fixed=fixed, parent=targets["astra"], roles=roles, approval=approval,
+                review_packet_v1=True)
 
 
 def diagnostics(capabilities, profile=None):
@@ -106,6 +107,22 @@ def select(policy, role, fallback_for):
     if key not in spec or key == "fallback" and (not fallback_for or policy["fixed"]):
         raise ValueError("fallback not authorized")
     return spec[key]
+
+
+def review_authority(policy, role, launch, fallback_for):
+    """Only a frozen default or a task-approved role may receive review material."""
+    spec = policy["roles"][role]
+    approved = policy["approval"]
+    default = freeze(policy["mode"])["roles"][role]
+    if (policy.get("review_packet_v1") is not True or role not in REVIEWS
+            or spec.get("access") != "read-only" or spec.get("runtimeMode") != "auto"
+            or launch["runtimeMode"] != "auto" or launch["interactionMode"] != "plan"
+            or launch["isolation"] != "shared" or launch["role"] != "review"
+            or launch["target"] != select(policy, role, fallback_for)
+            or spec != default and (policy["fixed"] or not approved or not approved.get("source")
+                                    or role not in approved["roles"])):
+        raise ValueError("unauthorized review packet route")
+    return layers_digest([policy, role, launch["target"], fallback_for])
 
 
 def binding(job, details):
@@ -146,7 +163,7 @@ def authorize(db, row, prior, details, info, step_id, fallback_for, pending, pol
                 or any(job[key] != value for key, value in failure["identities"].items())
                 or old.get("observed") != failure["observed"] or old.get("problems") != []
                 or usage.measure_child(job, source, old.get("metrics", {})).get("conflict")
-                or usage.route_mismatch(job["model"], old.get("metrics", {}))
+                or usage.route_mismatch(job["model"], old.get("metrics", {}), provider=job["provider"], details=old)
                 or db.execute("""SELECT 1 FROM events WHERE task_id=? AND kind='dispatch_pending'
                     AND json_extract(details,'$.role')=? AND json_extract(details,'$.item_id') IS ?
                     AND json_extract(details,'$.route_v1.fallback_for') IS NOT NULL""",
@@ -169,6 +186,7 @@ def validate_job(db, job, details, policy):
     target = select(policy, job["role"], route.get("fallback_for"))
     if (event.get("agent_id") != job["id"] or route.get("binding") != binding(job, details)
             or event.get("launch_digest") != layers_digest(details["launch"])
+            or event.get("review_packet_v1") != details.get("review_packet_v1")
             or route.get("target") != target or details["launch"]["target"] != target
             or details["launch"]["runtimeMode"] != "auto"
             or job["model"] != target["model"] or job["provider"] != target["providerInstanceId"]):
@@ -185,6 +203,8 @@ def exact(identities, target, observed):
 
 def failure(job, identities, details, host, tree, structured):
     if (not structured or host.get("failureKind") != "provider"
+            or job["role"] in REVIEWS and (details.get("review_permission_v1")
+                                           or details.get("cancel_requested_v1") or host.get("permissionWaits", []) != [])
             or host.get("status") != "failed" or host.get("latestTerminalStatus") != "failed"
             or host.get("clientRequestId") != job["request_id"] or host.get("changedFiles") != []
             or details["result"] != "failed" or details["problems"] or details["metrics"].get("conflict")
