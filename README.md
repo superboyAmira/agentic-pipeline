@@ -1,9 +1,60 @@
+<p align="center">
+  <img src="docs/assets/banner.svg" alt="Agentic Pipeline — Durable Multi-Agent Orchestration for T3 Code" width="100%" />
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-22c55e?style=flat-square" alt="License: MIT" /></a>
+  <img src="https://img.shields.io/badge/Python-3.11%2B-3776ab?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
+  <img src="https://img.shields.io/badge/Dependencies-Stdlib%20Only-6366f1?style=flat-square" alt="Stdlib Only" />
+  <img src="https://img.shields.io/badge/Platform-macOS-111827?style=flat-square&logo=apple&logoColor=white" alt="macOS" />
+  <img src="https://img.shields.io/badge/Host-T3%20Code-0ea5e9?style=flat-square" alt="T3 Code" />
+  <img src="https://img.shields.io/badge/Storage-SQLite%20WAL-0284c7?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite WAL" />
+  <img src="https://img.shields.io/badge/Dashboard-127.0.0.1%3A8765-10b981?style=flat-square" alt="Local Dashboard" />
+</p>
+
 # Agentic Pipeline
 
 Keep a T3 Code task across chats and process restarts. The parent uses a local
 JSON CLI to record decisions, workspaces, attempts and verification. A fresh
 chat can find the task, inspect the actual checkout and continue from the
 first unfinished step. The CLI stores its state outside managed repositories.
+
+## Architecture at a glance
+
+```mermaid
+flowchart LR
+  User["Developer"] -->|"$agentic-pipeline full / resume"| T3["T3 Code Parent (Astra High)"]
+  T3 -->|"JSON CLI (leases, gates, receipts)"| CLI["agentic-pipeline CLI"]
+  CLI -->|"atomic transactions"| DB[("SQLite WAL Registry & Artifacts")]
+  T3 -->|"delegate_task (auto / plan / worktree)"| Children["Child Agents (Writers, Readers, Reviewers)"]
+  Router["model-router CLI"] -->|"scan + recommend"| Config["~/.config/agentic-pipeline/routing.json"]
+  Router -->|"custom endpoints"| OC["~/.config/opencode/opencode.json"]
+  Config -->|"freeze routes on new + compact limits on next"| CLI
+  DB -->|"read-only WAL snapshot"| Dash["Local Analytics Dashboard (127.0.0.1:8765)"]
+```
+
+## Pipeline lifecycle
+
+```mermaid
+flowchart TD
+  S0["Steps -1..0: Bootstrap & Research (read-only)"] --> S1["Steps 1..2: Brainstorm & Plan (Parent)"]
+  S1 --> S3["Step 3: Plan Review (completeness + scope)"]
+  S3 --> S4["Step 4: Parallel Execution (up to 3 Implementers: auto / shared / isolated / sequential)"]
+  S4 --> S45["Step 4.5: Diff Audit & Mandatory Verification"]
+  S45 --> S5["Step 5: Agent Review (5 zero-tool JSON lenses)"]
+  S5 --> S6["Step 6: Code Smells Review"]
+  S6 --> S7["Step 7: Independent External Review"]
+  S7 --> S8["Step 8: Fresh Critical Review (implementation + quality)"]
+  S8 --> S9["Step 9: Docs Update"]
+  S9 --> S10["Step 10: Local Handoff (manual PR)"]
+
+  S45 -. "confirmed defect" .-> Fix["Scoped Fixer + Re-verify"]
+  S5 -. "confirmed finding" .-> Fix
+  S6 -. "confirmed finding" .-> Fix
+  S7 -. "confirmed finding" .-> Fix
+  S8 -. "confirmed finding" .-> Fix
+  Fix -. "green evidence" .-> S5
+```
 
 ## Quickstart
 
@@ -111,6 +162,15 @@ Never reissue accepted work. See [recovery](skill/recovery.md) for proof
 formats, heartbeat, pause, handoff and pre-compaction checkpoints.
 
 ## Global routing CLI and custom endpoints
+
+```mermaid
+flowchart LR
+  Providers["Enabled T3 Providers (Codex, Antigravity, OpenCode, Custom API)"] --> Scan["model-router scan / recommend"]
+  KB["Research Catalog (models-2026-12-31.md)"] --> Scan
+  Scan -->|"--apply (chmod 600)"| Routing["~/.config/agentic-pipeline/routing.json"]
+  Routing -->|"auto-frozen into routing_v1"| New["agentic-pipeline new"]
+  Routing -->|"target / hard token limits"| Next["agentic-pipeline next"]
+```
 
 The standalone [model-router](model-router-cli/model-router) CLI manages
 per-profile default routes in `~/.config/agentic-pipeline/routing.json`
