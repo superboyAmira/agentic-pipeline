@@ -21,6 +21,8 @@ DRIVER_EFFORT = {"codex": "reasoningEffort", "claudeAgent": "effort", "antigravi
                  "opencode": "variant"}
 SUBSCRIPTION = {"codex", "claudeAgent", "antigravity", "githubCopilot", "cursor"}
 GOALS = {"quality": 0.0, "balanced": 6.0, "budget": 14.0}
+COMPACT_GOAL = {"quality": 0.80, "balanced": 1.00, "budget": 0.85}
+COMPACT_ROLE = {"writer": 1.00, "research": 1.15, "bootstrap": 0.75, "docs": 0.75}
 FLOORS = dict(writer=60, docs=45, bootstrap=45, research=70, critical=50, fast=45, external=70)
 ROLES = sorted(routing.WRITERS | routing.READERS | routing.REVIEWS)
 ORDER = ("implementer", "fixer", "docs", "bootstrap", "research", "plan-review", "testing",
@@ -286,6 +288,44 @@ def _exposed(candidate):
             or candidate["privacy"] == "direct" and "China" in candidate["facts"].get("privacy", ""))
 
 
+def _round_k(value, step=5000):
+    return max(step, int(round(value / step)) * step)
+
+
+def compaction_for(model_id, archetype, goal="balanced", facts=None):
+    """Research-backed auto-compact policy for one model and role archetype."""
+    base = dict((facts or {}).get("compaction") or kb.compaction(model_id))
+    cliff = base.get("priceCliff")
+    window = base.get("contextWindow", 1_000_000)
+    if ":tee" in model_id.lower() and kb.lookup(model_id) == "glm-5.4":
+        window = 262_000
+    if archetype in ("critical", "fast", "external"):
+        return dict(
+            mode="single-shot", model=model_id, contextWindow=window,
+            target=32_000, hard=48_000, priceCliff=cliff,
+            reason="zero-tool review packet (12-25K); compact not needed for single-turn reviews",
+        )
+    scale = COMPACT_GOAL.get(goal, 1.0) * COMPACT_ROLE.get(archetype, 1.0)
+    target_tok = _round_k(base["target"] * scale)
+    hard_tok = _round_k(base["hard"] * scale)
+    ceiling = min(int(window * 0.80), int(cliff * 0.85) if cliff else window)
+    hard_tok = min(hard_tok, _round_k(ceiling))
+    target_tok = min(target_tok, max(20_000, hard_tok - 15_000))
+    return dict(
+        mode="auto-compact", model=model_id, contextWindow=window,
+        target=target_tok, hard=hard_tok, priceCliff=cliff,
+        reason=base["reason"],
+    )
+
+
+def parent_compaction(goal="balanced"):
+    """Compaction policy for the fixed Astra parent coordinator."""
+    policy = compaction_for(t3._ASTRA[1], "writer", goal=goal)
+    policy["t3IdleCompaction"] = "onReturn"
+    policy["enforcedBy"] = "agentic-pipeline next (pre-compaction checkpoint)"
+    return policy
+
+
 def _rank(candidates, archetype, goal, private, avoid_families=(), avoid_models=(), avoid_keys=(),
           avoid_provider=None):
     ranked = []
@@ -340,9 +380,11 @@ def recommend(inv, goal="balanced", private=False, fallbacks=True):
         if clash:
             warnings.append(f"{role}: no reviewer outside the writer family {sorted(avoid_families)}")
         spec = target(best, archetype, verified)
+        comp = compaction_for(best["model"], archetype, goal=goal, facts=best["facts"])
         info = dict(archetype=archetype, primary=label(spec), score=raw, value=value,
                     family=best["facts"]["family"], privacy=best["privacy"],
                     billing="subscription" if best["provider"] in SUBSCRIPTION else "metered",
+                    compaction=comp,
                     notes=" | ".join(filter(None, [best["facts"].get("risks"), best["facts"].get("privacy")])),
                     alternatives=[f"{label(target(c, archetype, verified))} ({s})" for c, s, _, _ in ranked[1:4]])
         entry = dict(primary=spec)
@@ -392,8 +434,13 @@ def recommend(inv, goal="balanced", private=False, fallbacks=True):
     if not roles:
         raise ValueError("no enabled T3 model matches the research catalog")
     routing.resolve_profile(profile)
+    compaction = dict(
+        parent=parent_compaction(goal),
+        roles={role: rationale[role]["compaction"] for role in ORDER if role in rationale},
+    )
     return dict(basis=kb.BASIS, goal=goal, private=private, verified=verified, parent=inv["parent"],
-                profile=profile, roles=rationale, warnings=list(dict.fromkeys(warnings)))
+                profile=profile, roles=rationale, compaction=compaction,
+                warnings=list(dict.fromkeys(warnings)))
 
 
 def parse_target(text, catalog=None):

@@ -18,7 +18,7 @@ import model_catalog as kb
 import route_advisor as advisor
 import route_config as store
 import routing_cli
-from pipeline import cli, routing
+from pipeline import cli, guidance, routing
 from tests.test_dispatch import PipelineFixture
 
 
@@ -469,6 +469,75 @@ class RoutingCliAndConfigTests(PipelineFixture):
         code, exported, err = self.run_router("--config", str(self.routing_cfg), "export", as_json=False)
         self.assertEqual((code, err), (0, ""))
         routing.resolve_profile(json.loads(exported))
+
+    def test_compaction_recommendations_tuning_opencode_and_guidance_enforcement(self):
+        caps = json.dumps(sample_catalog())
+        code, bal, err = self.run_router("--config", str(self.routing_cfg),
+                                         "recommend", "--capabilities", "-", "--goal", "balanced", "--apply", stdin=caps)
+        self.assertEqual((code, err), (0, None))
+        code, qual, _ = self.run_router("--config", str(self.routing_cfg),
+                                        "recommend", "--capabilities", "-", "--goal", "quality", stdin=caps)
+        self.assertEqual(code, 0)
+
+        # Quality compacts tighter than balanced; Astra stays strictly below 272K price cliff.
+        p_bal = bal["compaction"]["parent"]
+        p_qual = qual["compaction"]["parent"]
+        self.assertLess(p_qual["target"], p_bal["target"])
+        self.assertLess(p_bal["hard"], 272_000)
+        self.assertEqual(bal["compaction"]["roles"]["plan-review"]["mode"], "single-shot")
+        self.assertGreater(bal["compaction"]["roles"]["research"]["target"],
+                           bal["compaction"]["roles"]["bootstrap"]["target"])
+        # Haiku 5.5 respects its 70K standard-token cliff.
+        haiku_comp = advisor.compaction_for("claude-haiku-5-5", "bootstrap", goal="balanced")
+        self.assertLess(haiku_comp["hard"], 70_000)
+
+        # `compact show` reports both model policies and host integration.
+        code, shown, err = self.run_router("--config", str(self.routing_cfg), "compact", "show",
+                                           "--opencode-config", str(self.opencode_cfg))
+        self.assertEqual((code, err), (0, None))
+        self.assertFalse(shown["host"]["t3Code"]["perModelAutoCompactSupported"])
+        self.assertEqual(shown["compaction"]["parent"]["target"], p_bal["target"])
+
+        # Human-readable `compact show` renders cleanly.
+        code, text, err = self.run_router("--config", str(self.routing_cfg), "compact", "show",
+                                          "--opencode-config", str(self.opencode_cfg), as_json=False)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("Auto-Compaction Policy", text)
+        self.assertIn("Host integration (T3 Code & OpenCode):", text)
+
+        # Tuning parent compaction updates routing.json and warns if hard >= cliff.
+        code, tuned, err = self.run_router("--config", str(self.routing_cfg), "compact", "set", "parent",
+                                           "--target", "120000", "--hard", "280000")
+        self.assertEqual((code, err), (0, None))
+        self.assertTrue(any("price cliff" in w for w in tuned["warnings"]))
+
+        code, tuned, _ = self.run_router("--config", str(self.routing_cfg), "compact", "set", "parent",
+                                         "--target", "120000", "--hard", "180000")
+        self.assertEqual((code, tuned["warnings"]), (0, []))
+
+        # `pipeline.routing.global_compaction` + `guidance.occupancy` enforce the saved thresholds.
+        loaded = routing.global_compaction("personal", self.routing_cfg)
+        self.assertEqual((loaded["target"], loaded["hard"]), (120_000, 180_000))
+        sample = dict(source="t3", consent=True, session="parent", model="gpt-6.3-astra",
+                      window=1_000_000, used=185_000, at=1000)
+        # Without compaction policy, 18.5% of 1M would say "continue".
+        self.assertEqual(guidance.occupancy(sample, "parent", 1_000_000, 1000)["guidance"], "continue")
+        # With compaction policy, 185K >= 180K triggers checkpoint_before_compaction!
+        enforced = guidance.occupancy(sample, "parent", 1_000_000, 1000, compaction=loaded)
+        self.assertEqual(enforced["guidance"], "checkpoint_before_compaction")
+        self.assertEqual((enforced["compact_target"], enforced["compact_hard"]), (120_000, 180_000))
+
+        # `compact apply-opencode` writes OpenCode's compaction settings cleanly.
+        code, dry, _ = self.run_router("compact", "apply-opencode", "--reserved", "32000",
+                                       "--opencode-config", str(self.opencode_cfg), "--dry-run")
+        self.assertEqual((code, dry["dryRun"]), (0, True))
+        self.assertFalse(self.opencode_cfg.exists())
+
+        code, applied, err = self.run_router("compact", "apply-opencode", "--reserved", "32000",
+                                             "--opencode-config", str(self.opencode_cfg))
+        self.assertEqual((code, err), (0, None))
+        self.assertEqual(json.loads(self.opencode_cfg.read_text())["compaction"],
+                         dict(auto=True, prune=True, reserved=32000))
 
 
 if __name__ == "__main__":

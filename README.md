@@ -5,6 +5,41 @@ JSON CLI to record decisions, workspaces, attempts and verification. A fresh
 chat can find the task, inspect the actual checkout and continue from the
 first unfinished step. The CLI stores its state outside managed repositories.
 
+## Quickstart
+
+1. **Prerequisites (macOS):** T3 Code with Codex enabled (`gpt-6.3-astra` is
+   required for the parent) and at least one second provider for independent
+   reviews (for example Antigravity, Claude or OpenCode), plus Bash, Git,
+   Python 3.11+ (stdlib only, SQLite with JSON and `unixepoch()`), and
+   `~/.local/bin` in `PATH`.
+2. **Install CLI, skill and local dashboard:**
+   ```bash
+   ./install.sh
+   ./install.sh check
+   ```
+   This links `~/.local/bin/agentic-pipeline`, links the T3 Codex skill at
+   `~/.codex/skills/agentic-pipeline`, and starts the local analytics
+   dashboard on `http://127.0.0.1:8765/` via a macOS LaunchAgent.
+3. **Configure global child routing & auto-compaction thresholds** from your
+   enabled T3 providers (see [Global routing CLI](#global-routing-cli-and-custom-endpoints)):
+   ```bash
+   ./model-router-cli/model-router scan
+   ./model-router-cli/model-router recommend --goal balanced --apply
+   ./model-router-cli/model-router show
+   ```
+   *(Optional)* Enable local T3 token metering for your profile and OpenCode
+   auto-compaction:
+   ```bash
+   agentic-pipeline --profile personal metering enable
+   ./model-router-cli/model-router compact apply-opencode
+   ```
+4. **Run a task in T3 Code:** open your target repository in a new T3 Codex
+   chat (`gpt-6.3-astra`, `high`) and run
+   `$agentic-pipeline full <goal> in personal` (or `quick` / `review-only`).
+   In a fresh chat, continue with `$agentic-pipeline resume AL-001`.
+5. **Keep this checkout** for `./install.sh update`, `./install.sh rollback`
+   and `./install.sh uninstall` (uninstall retains task history and worktrees).
+
 ## Install for T3 Code
 
 Use a trusted checkout on macOS with Bash, Git and Python 3.11+ including
@@ -95,16 +130,32 @@ agent session, or local `~/.t3/userdata/settings.json` + `model-manifest.json`
 ./model-router-cli/model-router recommend --goal balanced --apply
 
 # Inspect, tweak individual roles or groups, export, or reset to built-in defaults
-# (default output is grouped by agent role; add --json for machine-readable JSON)
+# (default output is colorized & grouped by agent role; use --no-color or --json)
 ./model-router-cli/model-router show
-./model-router-cli/model-router set readers antigravity:gemini-helium@medium
+./model-router-cli/model-router set research antigravity:gemini-4-neon@high
 ./model-router-cli/model-router set critical antigravity:gemini-4-neon@high --fallback opencode:openrouter/anthropic/claude-sonnet-5.6@high
 ./model-router-cli/model-router export > routes.json
 ./model-router-cli/model-router reset
+
+# Inspect, tune, or apply OpenCode auto-compaction settings
+./model-router-cli/model-router compact show
+./model-router-cli/model-router compact set parent --target 120000 --hard 180000
+./model-router-cli/model-router compact apply-opencode
 ```
 
+**Auto-compaction behavior:** `recommend --apply` also saves research-backed
+per-model `target` / `hard` token thresholds (keeping sessions below Context
+Rot and API price cliffs such as 272K on GPT-6 or 70K standard tokens on
+Haiku 5.5). T3 Code itself currently exposes only a global `idleCompaction`
+setting rather than per-model limits; `agentic-pipeline next` reads the saved
+`parent` thresholds from `~/.config/agentic-pipeline/routing.json` and emits
+`prepare_checkpoint` / `checkpoint_before_compaction` before those token
+limits are crossed. For OpenCode child models, `compact apply-opencode`
+enables OpenCode's native `compaction: {auto: true, prune: true}`.
+
 Register a custom OpenAI-compatible or Anthropic-compatible API endpoint
-through OpenCode without storing secrets (keys stay in environment variables):
+through OpenCode without storing secrets (export the key variable where T3
+starts, for example in `~/.zshenv`, and restart T3):
 
 ```bash
 ./model-router-cli/model-router endpoint add corp \
@@ -124,6 +175,23 @@ for their profile (`source: global:<profile>:<digest>`). Later edits only affect
 future tasks. Pass `new --default-routes` to bypass the global config for a
 task, or `--routes-file` / `--routes` to override it. Eval and `--benchmark`
 tasks always lock built-in defaults.
+
+### Agent roles and pipeline stages
+
+| Stage | Role | Access / T3 mode | Purpose |
+| --- | --- | --- | --- |
+| All | `parent` *(fixed Astra High)* | coordinator | Plans, gates steps, builds review packets, adjudicates findings, integrates work |
+| `-1`, `0` | `bootstrap` | `read-only` (`plan`) | Discovers checks, manifests, entry points and missing metadata |
+| `0`–`2` | `research` | `read-only` (`plan`) | Traces architecture, callers, contracts and constraints before planning |
+| `3` | `plan-review` | `read-only` (`plan`, no tools) | Audits plan `completeness` and `scope` / parallel safety |
+| `4` | `implementer` | `scoped-write` (`default`) | Implements one reserved plan item and runs scoped tests (up to 3 parallel) |
+| `4`, `4.5`, `5`–`9` | `fixer` | `scoped-write` (`default`) | Fixes confirmed defects and adds regression tests |
+| `5` | `testing`, `implementation`, `quality`, `documentation`, `simplification` | `read-only` (`plan`, no tools) | Five independent JSON review lenses over the verified diff packet (`implementation` audits the code written by `implementer`) |
+| `6` | `smells` | `read-only` (`plan`, no tools) | Probes hidden coupling, broad catches, stale state and fragile assumptions |
+| `7` | `external-review` | `read-only` (`plan`) | Independent deep review challenging the full change and earlier verdicts |
+| `8` | `implementation`, `quality` | `read-only` (`plan`, no tools) | Fresh critical re-review of integration and remaining risk |
+| `9` | `docs` | `scoped-write` (`default`) | Updates approved documentation and checks examples against actual behavior |
+| `10` | `parent` | coordinator | Final status check and local handoff (PR creation stays manual) |
 
 ## Choose child models from JSON
 

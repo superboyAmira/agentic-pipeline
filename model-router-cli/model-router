@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""Standalone model-router CLI for agentic-pipeline."""
+from pathlib import Path
+import sys
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(1, str(HERE.parent))
+
+from routing_cli import main
+
+if __name__ == "__main__":
+    raise SystemExit(main())

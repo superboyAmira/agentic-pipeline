@@ -96,14 +96,17 @@ def global_routes(profile, path=None):
     return dict(_profile(section), approved=True, source=source(profile, section))
 
 
-def store(data, profile, routes, meta):
+def store(data, profile, routes, meta, compaction=None):
     clean = dict(presets=routes.get("presets", {}), roles=routes["roles"])
     if not clean["presets"]:
         del clean["presets"]
     routing.resolve_profile(clean)
-    data["profiles"][profile] = dict(clean, meta=dict(meta, basis=kb.BASIS,
-                                                      updatedAt=datetime.now(timezone.utc).isoformat(timespec="seconds")))
-    return data["profiles"][profile]
+    entry = dict(clean, meta=dict(meta, basis=kb.BASIS,
+                                  updatedAt=datetime.now(timezone.utc).isoformat(timespec="seconds")))
+    if compaction is not None:
+        entry["compaction"] = compaction
+    data["profiles"][profile] = entry
+    return entry
 
 
 def roles_for(name):
@@ -141,7 +144,104 @@ def set_roles(data, profile, role, primary, fallback=None):
     if not roles:
         data["profiles"].pop(profile, None)
         return None
-    return store(data, profile, dict(presets=presets, roles=roles), dict(section.get("meta", {}), edited=True))
+    comp = section.get("compaction")
+    if isinstance(comp, dict):
+        from route_advisor import compaction_for
+        comp = dict(comp, roles=dict(comp.get("roles", {})))
+        _, resolved = routing.resolve_profile(dict(presets=presets, roles=roles))
+        for name in roles_for(role):
+            if name in roles:
+                comp["roles"][name] = compaction_for(resolved[name]["primary"]["model"],
+                                                     kb.ROLE_ARCHETYPE[name],
+                                                     goal=section.get("meta", {}).get("goal", "balanced"))
+            else:
+                comp["roles"].pop(name, None)
+    return store(data, profile, dict(presets=presets, roles=roles),
+                 dict(section.get("meta", {}), edited=True), compaction=comp)
+
+
+def effective_compaction(data, profile):
+    """Return effective parent + per-role compaction (saved overrides + research defaults)."""
+    from route_advisor import compaction_for, parent_compaction
+    section = data["profiles"].get(profile) or {}
+    goal = (section.get("meta") or {}).get("goal", "balanced")
+    routes = _profile(section) if section.get("roles") else None
+    _, resolved = routing.resolve_profile(routes) if routes else routing._resolve({}, {})
+    saved = section.get("compaction") if isinstance(section.get("compaction"), dict) else {}
+    saved_roles = saved.get("roles") if isinstance(saved.get("roles"), dict) else {}
+    parent = dict(parent_compaction(goal), **(saved.get("parent") if isinstance(saved.get("parent"), dict) else {}))
+    roles = {}
+    for role, spec in resolved.items():
+        base = compaction_for(spec["primary"]["model"], kb.ROLE_ARCHETYPE[role], goal=goal)
+        override = saved_roles.get(role)
+        roles[role] = dict(base, **override) if isinstance(override, dict) else base
+    return dict(parent=parent, roles=roles)
+
+
+def set_compaction(data, profile, role_or_group, target_tokens, hard_tokens):
+    if (type(target_tokens) is not int or type(hard_tokens) is not int
+            or target_tokens < 10_000 or hard_tokens <= target_tokens or hard_tokens > 4_000_000):
+        raise ValueError("expected 10000 <= --target < --hard <= 4000000")
+    section = data["profiles"].get(profile)
+    if not section:
+        raise ValueError(f"no global routing for profile {profile}; run `model-router recommend --apply` first")
+    comp = effective_compaction(data, profile)
+    warnings = []
+    targets = ["parent"] if role_or_group == "parent" else list(roles_for(role_or_group))
+    for name in targets:
+        entry = comp["parent"] if name == "parent" else comp["roles"][name]
+        cliff = entry.get("priceCliff")
+        if cliff and hard_tokens >= cliff:
+            warnings.append(f"{name}: hard ({hard_tokens}) is at or above price cliff ({cliff})")
+        updated = dict(entry, target=target_tokens, hard=hard_tokens, custom=True)
+        if name == "parent":
+            comp["parent"] = updated
+        else:
+            comp["roles"][name] = updated
+    section["compaction"] = comp
+    section.setdefault("meta", {})["edited"] = True
+    return dict(profile=profile, updated=targets, target=target_tokens, hard=hard_tokens,
+                warnings=warnings)
+
+
+def host_compaction_status(t3_settings, opencode=OPENCODE):
+    """Read-only status of host compaction levers in T3 Code and OpenCode."""
+    t3_idle = None
+    try:
+        raw = receipts.parse(Path(t3_settings).read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            t3_idle = raw.get("idleCompaction")
+    except (OSError, ValueError):
+        pass
+    oc_comp = None
+    try:
+        if Path(opencode).exists():
+            raw = receipts.parse(Path(opencode).read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                oc_comp = raw.get("compaction")
+    except (OSError, ValueError):
+        pass
+    return dict(
+        t3Code=dict(
+            idleCompaction=t3_idle,
+            perModelAutoCompactSupported=False,
+            note="T3 Code exposes global idleCompaction only; per-model token thresholds are enforced by `agentic-pipeline next`",
+        ),
+        opencode=dict(config=str(opencode), compaction=oc_comp),
+    )
+
+
+def apply_opencode_compaction(*, auto=True, prune=True, reserved=None, opencode=OPENCODE, dry_run=False):
+    if reserved is not None and (type(reserved) is not int or not 4_000 <= reserved <= 200_000):
+        raise ValueError("--reserved must be between 4000 and 200000 tokens")
+    config = _opencode(opencode)
+    block = dict(auto=bool(auto), prune=bool(prune))
+    if reserved is not None:
+        block["reserved"] = reserved
+    config["compaction"] = block
+    if not dry_run:
+        _write(opencode, config, mode=0o600)
+    return dict(opencode=str(opencode), compaction=block, dryRun=dry_run)
 
 
 # Custom endpoints ------------------------------------------------------------

@@ -71,7 +71,8 @@ def _recommend(args, data):
     result["source"] = origin
     if args.apply:
         section = store.store(data, args.profile, result["profile"],
-                              dict(goal=args.goal, private=args.private, verified=result["verified"], source=origin))
+                              dict(goal=args.goal, private=args.private, verified=result["verified"], source=origin),
+                              compaction=result["compaction"])
         store.save(data, args.config)
         result["applied"] = dict(config=str(args.config), profile=args.profile,
                                  routeSource=store.source(args.profile, section))
@@ -84,12 +85,15 @@ def _show(args, data):
     section = data["profiles"].get(args.profile)
     profile = store._profile(section) if section else None
     _, roles = routing.resolve_profile(profile) if profile else routing._resolve({}, {})
+    comp = store.effective_compaction(data, args.profile)
     result = dict(config=str(args.config), profile=args.profile, custom=bool(section),
                   meta=(section or {}).get("meta"),
                   routeSource=store.source(args.profile, section) if section else None,
                   parent=routing.PRESETS["astra"][1] + " (fixed)",
+                  compaction=comp,
                   roles={role: dict(primary=advisor.label(spec["primary"]),
                                     **({"fallback": advisor.label(spec["fallback"])} if "fallback" in spec else {}),
+                                    compaction=comp["roles"][role],
                                     source="global" if profile and role in profile["roles"] else "built-in")
                          for role, spec in roles.items()},
                   endpoints=sorted(data["endpoints"]))
@@ -171,6 +175,22 @@ def _endpoint(args, data):
     return result
 
 
+def _compact(args, data):
+    if args.compact_action == "show":
+        return dict(
+            config=str(args.config), profile=args.profile,
+            compaction=store.effective_compaction(data, args.profile),
+            host=store.host_compaction_status(args.t3_settings, args.opencode_config),
+        )
+    if args.compact_action == "set":
+        result = store.set_compaction(data, args.profile, args.role, args.target, args.hard)
+        store.save(data, args.config)
+        return result
+    return store.apply_opencode_compaction(auto=not args.no_auto, prune=not args.no_prune,
+                                           reserved=args.reserved, opencode=args.opencode_config,
+                                           dry_run=args.dry_run)
+
+
 def handle(_, args):
     data = store.load(args.config)
     return args.routing_handler(args, data)
@@ -243,6 +263,25 @@ def parser():
         p = ep.add_parser(name)
         _format_flags(p)
         p.add_argument("name")
+
+    sub = action("compact", _compact, "Inspect, tune and apply per-model auto-compaction settings")
+    cp = sub.add_subparsers(dest="compact_action", required=True)
+    cp_show = cp.add_parser("show")
+    _format_flags(cp_show)
+    cp_show.add_argument("--t3-settings", type=Path, default=advisor.T3_SETTINGS)
+    cp_show.add_argument("--opencode-config", type=Path, default=store.OPENCODE)
+    cp_set = cp.add_parser("set")
+    _format_flags(cp_set)
+    cp_set.add_argument("role", help="parent, a role name, or writers|readers|reviews|critical|fast|all")
+    cp_set.add_argument("--target", type=int, required=True, help="Soft auto-compact target in tokens")
+    cp_set.add_argument("--hard", type=int, required=True, help="Hard pre-compaction ceiling in tokens")
+    cp_oc = cp.add_parser("apply-opencode")
+    _format_flags(cp_oc)
+    cp_oc.add_argument("--reserved", type=int, help="Optional token buffer reserved for compaction summary")
+    cp_oc.add_argument("--no-auto", action="store_true")
+    cp_oc.add_argument("--no-prune", action="store_true")
+    cp_oc.add_argument("--opencode-config", type=Path, default=store.OPENCODE)
+    cp_oc.add_argument("--dry-run", action="store_true")
     return root
 
 
@@ -258,7 +297,8 @@ def main(argv=None):
         if args.as_json or args.routing_action == "export":
             print(json.dumps(result, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False))
         else:
-            print(fmt.render(args.routing_action, result, getattr(args, "endpoint_action", None), color=args.color))
+            sub = getattr(args, "endpoint_action", None) or getattr(args, "compact_action", None)
+            print(fmt.render(args.routing_action, result, sub, color=args.color))
         return 0
     except (ValueError, OSError, TypeError, OverflowError, RuntimeError) as exc:
         message = redact(str(exc) if isinstance(exc, ValueError) else type(exc).__name__)[:512]

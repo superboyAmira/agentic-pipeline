@@ -57,6 +57,35 @@ def global_routes(profile, path=None):
     return dict(routes, approved=True, source=f"global:{profile}:{layers_digest(routes)[:12]}")
 
 
+def global_compaction(profile, path=None):
+    """Return the validated parent auto-compaction policy from the global routing config, or None."""
+    target = Path(path) if path is not None else GLOBAL_CONFIG
+    try:
+        info = target.lstat()
+    except FileNotFoundError:
+        return None
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
+            or info.st_size > 256 * 1024):
+        return None
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("version") != 1:
+        return None
+    section = (data.get("profiles") or {}).get(profile)
+    parent = (section.get("compaction") or {}).get("parent") if isinstance(section, dict) else None
+    if not isinstance(parent, dict):
+        return None
+    soft, hard = parent.get("target"), parent.get("hard")
+    cliff = parent.get("priceCliff")
+    if type(soft) is not int or type(hard) is not int or not 10_000 <= soft < hard <= 4_000_000:
+        return None
+    if cliff is not None and (type(cliff) is not int or cliff <= 0):
+        cliff = None
+    return dict(target=soft, hard=hard, priceCliff=cliff)
+
+
 def _resolve(approved, presets):
     targets = {name: dict(providerInstanceId=provider, model=model, options=options.copy())
                for name, (provider, model, options) in PRESETS.items()}

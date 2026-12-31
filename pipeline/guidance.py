@@ -13,10 +13,10 @@ import sys
 import time
 
 from . import (analytics, batch, budgets, dispatch, integration, lifecycle as life, recovery, review_packet,
-               reviews, t3, usage, verification, workflow)
+               reviews, routing, t3, usage, verification, workflow)
 from .artifacts import read_artifact
 from .privacy import redact
-from .registry import Registry, SCHEMA_VERSION, active_slots, validate_profile
+from .registry import Registry, SCHEMA_VERSION, active_slots, default_home, validate_profile
 
 VIEWS = ("compact", "normal", "diagnostic")
 _THRESHOLDS = ((90, "checkpoint_before_compaction"), (85, "checkpoint_now"),
@@ -219,7 +219,7 @@ def _snapshot(path, *, private):
         _check_snapshot(path, files, private)
 
 
-def occupancy(measurement, session, window, now):
+def occupancy(measurement, session, window, now, compaction=None):
     unknown = dict(percent=None, guidance="checkpoint_at_milestones")
     if (not isinstance(measurement, dict) or not session or type(window) is not int or window <= 0
             or set(measurement) != {"source", "consent", "session", "model", "window", "used", "at"}
@@ -230,8 +230,24 @@ def occupancy(measurement, session, window, now):
             or type(measurement["at"]) not in (int, float) or not 0 <= measurement["at"] <= now
             or not math.isfinite(measurement["at"]) or now - measurement["at"] > 60):
         return unknown
-    percent = 100 * measurement["used"] // window
-    return dict(percent=percent, guidance=next((msg for n, msg in _THRESHOLDS if percent >= n), "continue"))
+    used = measurement["used"]
+    percent = 100 * used // window
+    pct_guidance = next((msg for n, msg in _THRESHOLDS if percent >= n), "continue")
+    result = dict(percent=percent, guidance=pct_guidance)
+    if isinstance(compaction, dict):
+        soft, hard = compaction.get("target"), compaction.get("hard")
+        if type(soft) is int and type(hard) is int and 0 < soft < hard:
+            token_levels = ((hard, "checkpoint_before_compaction"), (int(hard * 0.90), "checkpoint_now"),
+                            (soft, "prepare_checkpoint"), (int(soft * 0.80), "summarize_progress"))
+            tok_guidance = next((msg for n, msg in token_levels if used >= n), "continue")
+            order = ("continue", "summarize_progress", "prepare_checkpoint",
+                     "checkpoint_now", "checkpoint_before_compaction")
+            result["guidance"] = max((pct_guidance, tok_guidance), key=order.index)
+            result["compact_target"] = soft
+            result["compact_hard"] = hard
+            if isinstance(compaction.get("priceCliff"), int):
+                result["price_cliff"] = compaction["priceCliff"]
+    return result
 
 
 def _budget(db, task, limits, now, balance):
@@ -493,7 +509,8 @@ def next_action(registry, task_id, *, view="normal", context=None, window=None):
     sessions = db.execute("SELECT thread_id FROM sessions WHERE run_id=? AND status='running'",
                           (row["run_id"],)).fetchall()
     session = sessions[0][0] if len(sessions) == 1 and row["expires_at"] > now else None
-    result["context"] = occupancy(context, session, window, now)
+    compaction = routing.global_compaction(registry.profile) if registry.home == default_home().resolve() else None
+    result["context"] = occupancy(context, session, window, now, compaction=compaction)
     result["stalled"] = row["run_status"] in ("running", "awaiting_bind") and row["expires_at"] <= now
     try:
         result["review_policy"] = reviews.selected(registry, row) or {"level": "strict"}
