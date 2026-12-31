@@ -1,12 +1,16 @@
 """Validated T3 presets, immutable task consent and single-use failure evidence."""
 import json
+import os
+from pathlib import Path
 import re
+import stat
 
 from . import t3, usage
-from .privacy import REDACTED, redact
+from .privacy import REDACTED, redact, unique_fields
 from .settings import layers_digest
 
 
+GLOBAL_CONFIG = Path.home() / ".config" / "agentic-pipeline" / "routing.json"
 PRESETS = {"astra": t3._ASTRA, "flash": t3._FLASH}
 WRITERS = {"implementer", "fixer", "docs"}
 READERS = {"bootstrap", "research"}
@@ -22,6 +26,35 @@ def resolve_profile(profile):
             or not isinstance(profile.get("presets", {}), dict) or redact(profile) != profile):
         raise ValueError("invalid child routing profile")
     return _resolve(profile["roles"], profile.get("presets", {}))
+
+
+def global_routes(profile, path=None):
+    """Load the private global routing profile for `new`, or None for built-in defaults."""
+    target = Path(path) if path is not None else GLOBAL_CONFIG
+    try:
+        info = target.lstat()
+    except FileNotFoundError:
+        return None
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
+            or info.st_size > 256 * 1024):
+        raise ValueError(f"expected a private routing config (chmod 600): {target}")
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"invalid routing config: {target}") from exc
+    if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("profiles", {}), dict):
+        raise ValueError(f"invalid routing config: {target}")
+    section = data["profiles"].get(profile)
+    if not section:
+        return None
+    if not isinstance(section, dict):
+        raise ValueError(f"invalid global routing for profile {profile}")
+    routes = {k: section[k] for k in ("presets", "roles") if k in section}
+    try:
+        resolve_profile(routes)
+    except ValueError as exc:
+        raise ValueError(f"invalid global routing for profile {profile}") from exc
+    return dict(routes, approved=True, source=f"global:{profile}:{layers_digest(routes)[:12]}")
 
 
 def _resolve(approved, presets):

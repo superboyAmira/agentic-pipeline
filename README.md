@@ -75,6 +75,56 @@ host evidence is unavailable or ambiguous, stop and reconcile manually.
 Never reissue accepted work. See [recovery](skill/recovery.md) for proof
 formats, heartbeat, pause, handoff and pre-compaction checkpoints.
 
+## Global routing CLI and custom endpoints
+
+The standalone [model-router](model-router-cli/model-router) CLI manages
+per-profile default routes in `~/.config/agentic-pipeline/routing.json`
+(`chmod 600`) without mixing model-selection logic into the core pipeline CLI.
+Recommendations come from the verified research catalog in
+[models-2026-12-31.md](model-router-cli/models-2026-12-31.md), matched against
+the providers currently enabled in T3 Code (using the live T3 bridge inside an
+agent session, or local `~/.t3/userdata/settings.json` + `model-manifest.json`
++ `opencode models` from a regular terminal).
+
+```bash
+# Scan enabled T3 providers (works from a regular terminal or inside T3)
+./model-router-cli/model-router scan
+
+# Recommend a role map (goals: quality | balanced | budget; add --private for direct/TEE only)
+./model-router-cli/model-router recommend --goal balanced
+./model-router-cli/model-router recommend --goal balanced --apply
+
+# Inspect, tweak individual roles or groups, export, or reset to built-in defaults
+# (default output is grouped by agent role; add --json for machine-readable JSON)
+./model-router-cli/model-router show
+./model-router-cli/model-router set readers antigravity:gemini-helium@medium
+./model-router-cli/model-router set critical antigravity:gemini-4-neon@high --fallback opencode:openrouter/anthropic/claude-sonnet-5.6@high
+./model-router-cli/model-router export > routes.json
+./model-router-cli/model-router reset
+```
+
+Register a custom OpenAI-compatible or Anthropic-compatible API endpoint
+through OpenCode without storing secrets (keys stay in environment variables):
+
+```bash
+./model-router-cli/model-router endpoint add corp \
+  --base-url https://llm.example.com/v1 \
+  --model coder-pro --key-env CORP_API_KEY \
+  --like claude-sonnet-5.6
+./model-router-cli/model-router endpoint check corp
+./model-router-cli/model-router endpoint list
+./model-router-cli/model-router endpoint remove corp
+```
+
+Restart OpenCode in T3 so the new `opencode:<endpoint>/<model>` targets
+appear in T3's catalog, then run `./model-router-cli/model-router recommend`.
+
+New `agentic-pipeline new` tasks automatically freeze the active global routing
+for their profile (`source: global:<profile>:<digest>`). Later edits only affect
+future tasks. Pass `new --default-routes` to bypass the global config for a
+task, or `--routes-file` / `--routes` to override it. Eval and `--benchmark`
+tasks always lock built-in defaults.
+
 ## Choose child models from JSON
 
 Use [routes.device.json](examples/routes.device.json) as a starting point.
@@ -218,7 +268,7 @@ For a separate instance use `ap serve --port 8766 --config /absolute/path/to/con
 | CLI and installation | [CLI](pipeline/cli.py), [installer](installer.py) |
 | Transactions and private storage | [Registry](pipeline/registry.py), [artifacts](pipeline/artifacts.py), [privacy](pipeline/privacy.py) |
 | Ownership and resumption | [Lifecycle](pipeline/lifecycle.py), [recovery](pipeline/recovery.py), [workspace](pipeline/workspace.py) |
-| Workflow and T3 | [Stages](pipeline/workflow.py), [dispatch](pipeline/dispatch.py), [routing](pipeline/t3.py), [batches](pipeline/batch.py) |
+| Workflow and T3 | [Stages](pipeline/workflow.py), [dispatch](pipeline/dispatch.py), [routing](pipeline/t3.py), [model-router CLI](model-router-cli/model-router), [batches](pipeline/batch.py) |
 | Step 4 groups | [Execution policy](pipeline/execution.py), [isolated patches](pipeline/patches.py), [integration](pipeline/integration.py) |
 | Review and measurement | [Review packets](pipeline/review_packet.py), [operations](pipeline/operations.py) |
 | Verification | [Configuration](pipeline/config.py), [policy](pipeline/policy.py), [checks](pipeline/checks.py), [evidence](pipeline/verification.py) |

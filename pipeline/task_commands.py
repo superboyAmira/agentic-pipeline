@@ -198,6 +198,8 @@ def register(subparsers, *, discover=None):
     routes = parser.add_mutually_exclusive_group()
     routes.add_argument("--routes", type=_acceptance, help="Task-specific approval, source and role presets")
     routes.add_argument("--routes-file", type=_routes_file, metavar="PATH", help="Reusable JSON route profile")
+    routes.add_argument("--default-routes", action="store_true",
+                        help="Ignore the global routing config and use built-in routes")
     parser.add_argument("--route-source", metavar="REF", help="Task approval reference for --routes-file")
     parser.add_argument("--benchmark", action="store_true", help="Lock benchmark to the default routes")
     parser.add_argument("--base")

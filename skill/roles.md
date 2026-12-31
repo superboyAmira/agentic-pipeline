@@ -77,8 +77,11 @@ ap new "$PWD" --goal "$goal" --owner "$owner" --mode full \
 Check `defaults` in the preview and compare it with `routing_v1.roles` in
 `ap requirements "$id"` before dispatch. The registry stores resolved
 targets and the source reference. Resume uses that snapshot even if the
-file is edited or removed. Omit routing flags for default choices. Eval
-and benchmark tasks reject overrides. The parent stays on Astra High.
+file is edited or removed. When a private global routing profile exists in
+`~/.config/agentic-pipeline/routing.json` (managed via `model-router-cli/model-router`), `new`
+freezes it automatically unless `--default-routes`, `--routes`,
+`--routes-file`, `--benchmark` or `--mode eval` is supplied. Eval and
+benchmark tasks reject overrides. The parent stays on Astra High.
 Every child uses auto and the role's original interaction mode.
 
 The distribution's `examples/routes.device.json` keeps Astra High for the

@@ -6,7 +6,7 @@ from pathlib import Path
 import sqlite3
 import sys
 
-from . import guidance, operator_commands, task_commands, workflow, workflow_commands
+from . import guidance, operator_commands, routing, task_commands, workflow, workflow_commands
 from .privacy import redact, safe_json
 from .registry import Registry, default_home, profiles, validate_profile
 
@@ -36,6 +36,9 @@ def execute(args, *, before_serve=None):
     validate_profile(args.profile)
     if args.command == "providers" or getattr(args, "action", None) == "mutate":
         return args.handler(None, args)
+    if (args.command == "new" and args.home is None and not args.default_routes and args.routes is None
+            and args.routes_file is None and not args.benchmark and args.mode != "eval"):
+        args.routes = routing.global_routes(args.profile)  # Frozen into the task at creation.
     target = args.home or default_home()
     home = target.expanduser().resolve()
     if any((folder / ".git").exists() for folder in (home, *home.parents)):
