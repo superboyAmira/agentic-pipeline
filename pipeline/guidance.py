@@ -219,12 +219,13 @@ def _snapshot(path, *, private):
         _check_snapshot(path, files, private)
 
 
-def occupancy(measurement, session, window, now, compaction=None):
+def occupancy(measurement, session, window, now, compaction=None, *, model=None):
     unknown = dict(percent=None, guidance="checkpoint_at_milestones")
+    expected_model = model or t3._ASTRA[1]
     if (not isinstance(measurement, dict) or not session or type(window) is not int or window <= 0
             or set(measurement) != {"source", "consent", "session", "model", "window", "used", "at"}
             or measurement["source"] != "t3" or measurement["consent"] is not True
-            or measurement["session"] != session or measurement["model"] != t3._ASTRA[1]
+            or measurement["session"] != session or measurement["model"] != expected_model
             or type(measurement["window"]) is not int or measurement["window"] != window
             or type(measurement["used"]) is not int or not 0 <= measurement["used"] <= window < 2**63
             or type(measurement["at"]) not in (int, float) or not 0 <= measurement["at"] <= now
@@ -277,8 +278,12 @@ def _dispatch(db, row, result, step, role, before, **fields):
                                                     lens=fields.get("lens"), plan=fields.get("plan_id"))
     if role in review_packet.OBJECTIVES and "review_context_v1" in before:
         missing = review_packet.amendment(db, prior, before, lens)
-        fields["review_packet_v1"] = dict(mode="packet-only", tools=[], missing=missing,
-                                          max_bytes=review_packet.MAX_BYTES if missing else review_packet.INITIAL_BYTES)
+        packet_hint = dict(mode="packet-only", tools=[], missing=missing,
+                           max_bytes=review_packet.MAX_BYTES if missing else review_packet.INITIAL_BYTES)
+        redacted = review_packet.redaction_gaps(db, prior, before, lens)
+        if redacted:
+            packet_hint["redaction_gaps"] = redacted
+        fields["review_packet_v1"] = packet_hint
     budget["retries"] = max(0, budget["max_retries"] - max(0, attempts-1))
     if not budgets.retry_allowed(attempts, budget["max_retries"]):
         return "checkpoint_budget_exhausted"
@@ -510,7 +515,8 @@ def next_action(registry, task_id, *, view="normal", context=None, window=None):
                           (row["run_id"],)).fetchall()
     session = sessions[0][0] if len(sessions) == 1 and row["expires_at"] > now else None
     compaction = routing.global_compaction(registry.profile) if registry.home == default_home().resolve() else None
-    result["context"] = occupancy(context, session, window, now, compaction=compaction)
+    parent_model = details.get("routing_v1", {}).get("parent", {}).get("model")
+    result["context"] = occupancy(context, session, window, now, compaction=compaction, model=parent_model)
     result["stalled"] = row["run_status"] in ("running", "awaiting_bind") and row["expires_at"] <= now
     try:
         result["review_policy"] = reviews.selected(registry, row) or {"level": "strict"}

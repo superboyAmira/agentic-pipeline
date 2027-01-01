@@ -238,7 +238,7 @@ def require_implementation(db, step_id, item_id):
 
 def reserve(registry, task_id, owner, generation, *, role, capabilities, host_workspace=None,
             item_id=None, files=(), lens=None, estimate=None, retry_reason=None, fallback_for=None,
-            review_context=None):
+            review_context=None, allow_redacted_gaps=False):
     from . import verification
     row = life.state(registry.db, task_id)
     _host_root(row, host_workspace)
@@ -252,13 +252,14 @@ def reserve(registry, task_id, owner, generation, *, role, capabilities, host_wo
     request = "pipeline:" + uuid4().hex
     requirements = life.requirements(registry, task_id)
     policy = requirements.get("routing_v1") or routing.freeze(row["mode"])
-    if review_context is not None and (role not in routing.REVIEWS
+    if (review_context is not None or allow_redacted_gaps) and (
+            role not in routing.REVIEWS
             or requirements.get("routing_v1", {}).get("review_packet_v1") is not True):
         raise ValueError("review context requires an authorized packet review")
     if policy["mode"] != row["mode"]:
         raise ValueError("task mode differs from routing approval")
     target = routing.select(policy, role, fallback_for)
-    launch = t3.launch(role, request, capabilities, target=target)
+    launch = t3.launch(role, request, capabilities, target=target, parent=policy.get("parent"))
     before = inputs(registry, row) if not scope else []
     proof = None
     if name in ("5", "6", "7", "8", "9") and role != "fixer":
@@ -363,7 +364,8 @@ def reserve(registry, task_id, owner, generation, *, role, capabilities, host_wo
         info["reservation"] = details["reservation_v1"]
         if role in routing.REVIEWS and "review_context_v1" in before:
             review_packet.prepare(registry, row, step, details, info, requirements, prior,
-                                  ranges=review_context, tree=review_tree)
+                                  ranges=review_context, tree=review_tree,
+                                  allow_redacted_gaps=allow_redacted_gaps)
             if review_tree is not None and inputs(registry, row) != before:
                 raise ValueError("review inputs changed during context capture")
         budgets.backoff(db, step["id"], role, item_id, details, retry_reason)
@@ -397,7 +399,7 @@ def _group_plan(registry, row, current, tree, capabilities, host_workspace, esti
     routes = requirements["routing_v1"]
     if routes["mode"] != row["mode"]:
         raise ValueError("task mode differs from routing approval")
-    t3.validate_parent(capabilities)
+    t3.validate_parent(capabilities, expected=routes.get("parent"))
     target = t3._bind(t3._route(routing.select(routes, "implementer", None)), capabilities)
     items = db.execute("SELECT * FROM work_items WHERE task_id=? ORDER BY position", (task_id,)).fetchall()
     text = workflow._approved_plan(registry, row)

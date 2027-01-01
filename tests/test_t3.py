@@ -83,6 +83,60 @@ class Routing(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 t3.validate_observed(target, dict(observed, **change))
 
+    def test_provider_native_execution_aliases_work_for_any_model(self):
+        # Antigravity: any model + string thought_level accepts <model>-<thought_level>
+        for model, level in (("gemini-4-carbon", "high"), ("gemini-helium", "medium"),
+                             ("claude-opus-5-5", "high"), ("future-model-x", "low")):
+            target = dict(providerInstanceId="antigravity", model=model, options={"thought_level": level})
+            alias = f"{model}-{level}"
+            self.assertEqual(t3.execution_aliases(target), (alias,))
+            self.assertEqual(t3.validate_observed(target, dict(target, executedModel=alias)), alias)
+            with self.assertRaisesRegex(ValueError, "executedModel"):
+                t3.validate_observed(target, dict(target, executedModel=f"{model}-xhigh"))
+        # OpenCode: gateway-prefixed models accept gateway-unprefixed executedModel
+        oc = dict(providerInstanceId="opencode", model="openrouter/anthropic/claude-opus-5.6",
+                  options={"variant": "high"})
+        self.assertEqual(t3.execution_aliases(oc), ("anthropic/claude-opus-5.6",))
+        self.assertEqual(t3.validate_observed(oc, dict(oc, executedModel="anthropic/claude-opus-5.6")),
+                         "anthropic/claude-opus-5.6")
+        with self.assertRaisesRegex(ValueError, "executedModel"):
+            t3.validate_observed(oc, dict(oc, executedModel="anthropic/claude-sonnet-5.6"))
+        # ClaudeAgent: accepts exact -YYYYMMDD dated snapshot only
+        cl = dict(providerInstanceId="claudeAgent", model="claude-opus-5-6", options={"effort": "high"})
+        self.assertEqual(t3.validate_observed(cl, dict(cl, executedModel="claude-opus-5-6-20261201")),
+                         "claude-opus-5-6-20261201")
+        with self.assertRaisesRegex(ValueError, "executedModel"):
+            t3.validate_observed(cl, dict(cl, executedModel="claude-opus-5-6-beta"))
+
+    def test_configurable_parent_validation_and_launch(self):
+        ag_parent = dict(providerInstanceId="antigravity", model="gemini-4-neon",
+                         options={"thought_level": "high"})
+        ag_reviewer = dict(providerInstanceId="antigravity", model="gemini-4-carbon",
+                           options={"thought_level": "high"})
+        catalog = dict(
+            inheritedProviderInstanceId="antigravity",
+            inheritedModel="gemini-4-neon",
+            inheritedOptions=[dict(id="thought_level", value="high")],
+            providers=[dict(
+                providerInstanceId="antigravity", driverKind="antigravity",
+                canRunChildTask=True, canRunCrossProviderChildTask=True, runtimeModes=["auto"],
+                models=[
+                    dict(id="gemini-4-neon", options=[dict(id="thought_level", values=["high", "medium"])]),
+                    dict(id="gemini-4-carbon", options=[dict(id="thought_level", values=["high"])]),
+                ],
+            )],
+        )
+        # Default validate_parent still enforces Astra; explicit expected validates Antigravity parent.
+        with self.assertRaises(ValueError):
+            t3.validate_parent(catalog)
+        self.assertEqual(t3.validate_parent(catalog, expected=ag_parent), ag_parent)
+        launched = t3.launch("quality", "req-1", catalog, target=ag_reviewer, parent=ag_parent)
+        self.assertEqual(launched["target"], ag_reviewer)
+        self.assertEqual(launched["interactionMode"], "plan")
+        bad_catalog = dict(catalog, inheritedModel="gemini-4-carbon")
+        with self.assertRaisesRegex(ValueError, "model"):
+            t3.validate_parent(bad_catalog, expected=ag_parent)
+
     def test_custom_review_launch_and_luna_metadata(self):
         catalog, luna, native = custom_catalog()
         for target in (luna, native):

@@ -33,10 +33,10 @@ def _routes_file(path):
         profile = receipts.parse(data.decode("utf-8"))
     except ValueError as exc:
         raise argparse.ArgumentTypeError("expected valid UTF-8 JSON with unique keys") from exc
-    if (not isinstance(profile, dict) or profile.keys() - {"roles", "presets"}
+    if (not isinstance(profile, dict) or profile.keys() - {"roles", "presets", "parent"}
             or not isinstance(profile.get("roles"), dict) or not profile["roles"]
             or not isinstance(profile.get("presets", {}), dict)):
-        raise argparse.ArgumentTypeError("expected nonempty roles and optional presets only")
+        raise argparse.ArgumentTypeError("expected nonempty roles and optional presets/parent only")
     return profile
 
 

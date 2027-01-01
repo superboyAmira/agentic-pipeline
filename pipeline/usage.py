@@ -390,10 +390,11 @@ def pending_alias(job, details, models, rows=()):
             or target.get("model") != job["model"]):
         return False
     try:
-        alias = t3.execution_alias(target)
+        aliases = t3.execution_aliases(target)
     except ValueError:
         return False
-    if not alias or set(models) - {job["model"]} != {alias}:
+    extra = set(models) - {job["model"]}
+    if not aliases or len(extra) != 1 or next(iter(extra)) not in aliases:
         return False
     start, end = record.get("started"), record.get("ended")
     return all(r["thread"] == job["thread_id"]
@@ -557,11 +558,11 @@ def _parent_rows(db, run, database):
     return rows
 
 
-def measure_parent(db, run, database, previous):
+def measure_parent(db, run, database, previous, *, model=None):
     rows = _parent_rows(db, run, database)
     if rows is None:
         return dict(previous, usageCoverage="ambiguous", **dict.fromkeys(_FIELDS))
-    return _merge(rows, t3._ASTRA[1], previous)
+    return _merge(rows, model or t3._ASTRA[1], previous)
 
 
 def save(db, job, metrics, duration=None):
@@ -589,13 +590,16 @@ def changes(db, task_id, database, *, parents_only=False):
             metrics = measure_child(job, database, prior)
             if metrics != prior:
                 yield job, job["run_id"], metrics
+    task_row = db.execute("SELECT details FROM tasks WHERE id=?", (task_id,)).fetchone()
+    parent_model = (json.loads(task_row[0]).get("routing_v1", {}).get("parent", {}).get("model")
+                    if task_row else None)
     for run in db.execute("""SELECT r.*,s.thread_id FROM runs r JOIN sessions s ON s.run_id=r.id
                              WHERE r.task_id=? AND s.thread_id IS NOT NULL""", (task_id,)):
         saved = db.execute("SELECT * FROM usage WHERE run_id=? AND agent_id IS NULL", (run["id"],)).fetchall()
         if saved and (len(saved) != 1 or saved[0]["source"] != "t3.parent.v1"):
             continue  # Never combine host totals with a legacy/manual aggregate.
         prior = json.loads(saved[0]["details"]) if saved else {}
-        metrics = measure_parent(db, run, database, prior)
+        metrics = measure_parent(db, run, database, prior, model=parent_model)
         if metrics != prior:
             yield None, run["id"], metrics
 

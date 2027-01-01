@@ -57,7 +57,11 @@ def _amounts(inputs, outputs, cached):
 def _measurements(db, task_id, source):
     """Overlay the rows a refresh would replace, without modifying the registry."""
     replaced = set()
-    parent = dict(model=t3._ASTRA[1], provider=t3._ASTRA[0], details=None)
+    task_row = db.execute("SELECT details FROM tasks WHERE id=?", (task_id,)).fetchone()
+    parent_route = json.loads(task_row[0]).get("routing_v1", {}).get("parent") if task_row else None
+    parent = (dict(model=parent_route["model"], provider=parent_route["providerInstanceId"], details=None)
+              if isinstance(parent_route, dict) and parent_route.get("model") and parent_route.get("providerInstanceId")
+              else dict(model=t3._ASTRA[1], provider=t3._ASTRA[0], details=None))
     for job, run_id, metrics in usage.changes(db, task_id, source):
         agent_id = job["id"] if job is not None else None
         replaced.add((run_id, agent_id))

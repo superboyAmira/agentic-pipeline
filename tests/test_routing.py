@@ -637,3 +637,61 @@ class RouteTests(PipelineFixture):
         self.discard(self.job)
         with self.assertRaises(ValueError):
             self.retry()
+
+    def test_configurable_antigravity_parent_in_routes_and_fallback_independence(self):
+        neon = dict(providerInstanceId="antigravity", model="gemini-4-neon", options={"thought_level": "high"})
+        carbon = dict(providerInstanceId="antigravity", model="gemini-4-carbon", options={"thought_level": "high"})
+        helium = dict(providerInstanceId="antigravity", model="gemini-helium", options={"thought_level": "high"})
+        catalog = dict(
+            inheritedProviderInstanceId="antigravity",
+            inheritedModel="gemini-4-neon",
+            inheritedOptions=[dict(id="thought_level", value="high")],
+            providers=[dict(
+                providerInstanceId="antigravity", driverKind="antigravity",
+                canRunChildTask=True, canRunCrossProviderChildTask=True, runtimeModes=["auto"],
+                models=[
+                    dict(id="gemini-4-neon", options=[dict(id="thought_level", values=["high"])]),
+                    dict(id="gemini-4-carbon", options=[dict(id="thought_level", values=["high"])]),
+                    dict(id="gemini-helium", options=[dict(id="thought_level", values=["high"])]),
+                ],
+            )],
+        )
+        # Reviewer fallback must not reuse the configured custom parent model.
+        bad_profile = dict(
+            parent="neon",
+            presets={"neon": neon, "carbon": carbon},
+            roles={"implementer": {"primary": "carbon"}, "quality": {"primary": "carbon", "fallback": "neon"}},
+        )
+        with self.assertRaisesRegex(ValueError, "author model"):
+            routing.resolve_profile(bad_profile)
+
+        profile = dict(
+            parent="neon",
+            presets={"neon": neon, "carbon": carbon, "helium": helium},
+            roles={"implementer": {"primary": "neon"}, "quality": {"primary": "carbon", "fallback": "helium"}},
+        )
+        diag = routing.diagnostics(catalog, profile=profile)
+        self.assertTrue(diag["parent"]["available"])
+        routes = dict(profile, approved=True, source="antigravity-bench")
+        frozen = routing.freeze("review-only", routes)
+        self.assertEqual(frozen["parent"], neon)
+        # Eval/benchmark still rejects custom parent routes.
+        with self.assertRaisesRegex(ValueError, "fixed benchmark"):
+            routing.freeze("eval", routes)
+        self.run_task("review-only", routes=routes)
+        self.file.write_text("antigravity review target\n")
+        self.invoke(verification.verify)
+        self.begin("5")
+        self.invoke(verification.review_index)
+        job = self.invoke(dispatch.reserve, capabilities=catalog, role="quality")
+        self.assertEqual(job["launch"]["target"], carbon)
+        reply = json.loads(job["launch"]["task"])["reply"]
+        native = settled(taskId="ag-task", childThreadId="ag-thread", childRunId="run:thread:ag-thread:ordinal:1",
+                         latestTerminalRunId="run:thread:ag-thread:ordinal:2",
+                         clientRequestId=job["request_id"], changedFiles=[])
+        raw = dict(host=native, observed=dict(carbon, executedModel="gemini-4-carbon-high"),
+                   summary=json.dumps(dict(reply, summary="Clean review under Antigravity parent.")))
+        with patch("sys.stdin", StringIO(json.dumps(raw))):
+            event = self.invoke(receipts.submit, request_id=job["request_id"])
+        self.assertEqual(event["status"], "completed")
+        self.assertEqual(event["executed_model"], "gemini-4-carbon-high")

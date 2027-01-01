@@ -419,6 +419,26 @@ class DispatchTests(PipelineFixture):
         self.report(job, host=dict(taskId="native", runId="run", latestTerminalRunId="run"), adopt=True)
         self.assertEqual(self.db.execute("SELECT t3_run_id FROM agents").fetchone()[0], "run")
 
+    def test_multirun_ordinal_latest_terminal_run_id_settles_and_rejects_foreign(self):
+        job = self.quick()
+        prefix = "run:thread:thread%3Adelegated-task%3Aabc:ordinal:"
+        self.report(job, "running", dict(taskId="native", childThreadId="thread", childRunId=prefix + "1"))
+        # Different thread prefix or regressed ordinal must still be rejected.
+        for bad in (
+            dict(childRunId=prefix + "1", latestTerminalRunId="run:thread:other:ordinal:2"),
+            dict(childRunId=prefix + "2", latestTerminalRunId=prefix + "1"),
+            dict(childRunId=prefix + "1", runId=prefix + "2", latestTerminalRunId=prefix + "2"),
+        ):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "identity"):
+                self.report(job, host=dict(taskId="native", childThreadId="thread", **bad))
+        # Advancing :ordinal:N on the exact same child thread settles cleanly and preserves t3_run_id.
+        event = self.report(job, host=dict(
+            taskId="native", childThreadId="thread",
+            childRunId=prefix + "1", latestTerminalRunId=prefix + "2",
+        ))
+        self.assertEqual(event["status"], "completed")
+        self.assertEqual(self.db.execute("SELECT t3_run_id FROM agents").fetchone()[0], prefix + "1")
+
     def test_partial_delivery_and_interrupted_host_require_disposition(self):
         job = self.quick()
         for status, native in (("partial", "completed"), ("failed", "interrupted")):

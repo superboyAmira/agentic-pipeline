@@ -2,11 +2,25 @@
 from contextlib import contextmanager, nullcontext
 import hashlib
 import json
+import re
 import sqlite3
 import sys
 
 from . import lifecycle as life, t3
 from .privacy import REDACTED, redact, unique_fields
+
+
+_RUN_ORDINAL = re.compile(r"^(.+:ordinal:)([1-9][0-9]*)$")
+
+
+def same_run_lineage(initial, terminal) -> bool:
+    """True when terminal is the same T3 child thread run or a later :ordinal:N continuation."""
+    if initial == terminal:
+        return True
+    if not isinstance(initial, str) or not isinstance(terminal, str):
+        return False
+    a, b = _RUN_ORDINAL.fullmatch(initial), _RUN_ORDINAL.fullmatch(terminal)
+    return bool(a and b and a.group(1) == b.group(1) and int(b.group(2)) >= int(a.group(2)))
 
 
 COLUMNS = {"taskId": "t3_task_id", "childThreadId": "thread_id",
@@ -90,10 +104,18 @@ def identities(job, host):
     if not isinstance(host, dict) or host.get("clientRequestId", job["request_id"]) != job["request_id"]:
         raise ValueError("invalid host request")
     if any(key in host for key in t3.RUN_IDS):
-        runs = {life._label(host[key], key) for key in t3.RUN_IDS if host.get(key) is not None}
-        if len(runs) > 1:
+        primary = [life._label(host[key], key) for key in ("childRunId", "runId") if host.get(key) is not None]
+        if len(set(primary)) > 1:
             raise ValueError("T3 run identity mismatch")
-        host = dict(host, runId=next(iter(runs), None))
+        terminal = (life._label(host["latestTerminalRunId"], "latestTerminalRunId")
+                    if host.get("latestTerminalRunId") is not None else None)
+        base = primary[0] if primary else None
+        if base is not None and terminal is not None and not same_run_lineage(base, terminal):
+            raise ValueError("T3 run identity mismatch")
+        canonical = base if base is not None else terminal
+        if base is None and terminal is not None and job["t3_run_id"] and same_run_lineage(job["t3_run_id"], terminal):
+            canonical = job["t3_run_id"]
+        host = dict(host, runId=canonical)
     result = {}
     for key, column in COLUMNS.items():
         value = host.get(key) if key == "taskId" else host.get(key, job[column])
@@ -177,8 +199,11 @@ def _native(registry, parent, request_id, environment, snapshot=None):
         if len(rows) != 1 or rows[0][:2] != (parent, request_id):
             raise ValueError("missing or ambiguous original T3 dispatch")
         task, thread, run = (life._label(v, "projected identity") for v in rows[0][2:5])
-        if any(actual is not None and actual != expected for actual, expected in
-               zip(rows[0][5:], (run, run, request_id, environment))):
+        run_id, latest_run, out_req, out_env = rows[0][5:]
+        if (run_id is not None and run_id != run
+                or latest_run is not None and not same_run_lineage(run, latest_run)
+                or out_req is not None and out_req != request_id
+                or out_env is not None and out_env != environment):
             raise ValueError("conflicting projected T3 identities")
         # Also reject reuse under a different request, even outside this session.
         count = db.execute("""

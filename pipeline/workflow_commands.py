@@ -59,9 +59,12 @@ def register(subparsers):
         parser.add_argument("--group-id", required=True)
         parser.add_argument("--reason", required=True)
     parser = command("dispatch", dispatch.reserve, "role", "capabilities", "host_workspace",
-                     "item_id", "files", "lens", "estimate", "retry_reason", "fallback_for", "review_context")
+                     "item_id", "files", "lens", "estimate", "retry_reason", "fallback_for",
+                     "review_context", "allow_redacted_gaps")
     parser.add_argument("--review-context", action=_ReviewContext, metavar="JSON",
                         help='Parent-selected tracked excerpts, e.g. [{"path":"main.go","first":1,"last":20}]')
+    parser.add_argument("--allow-redacted-gaps", action="store_true",
+                        help="Explicitly acknowledge privacy-redacted review packet gaps so review can settle")
     parser.add_argument("--fallback-for", help="Disposed provider failure request ID")
     parser.add_argument("--estimate", type=receipts.parse,
                         help="JSON inputTokens, outputTokens and optional cachedInputTokens")

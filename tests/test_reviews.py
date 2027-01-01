@@ -1201,3 +1201,70 @@ class ReviewTests(PacketFixture):
             self.invoke(workflow.verdict, finding_id=confirmed[-1], verdict="confirmed", reason="required")
         self.assertEqual(workflow.fix_groups(self.db, self.task), [dict(path="source", findings=confirmed)])
         self.assertEqual(self.invoke(workflow.bump, counter="review_rounds", reason="fix")["value"], 1)
+
+    def test_code_regexes_and_placeholders_are_not_falsely_flagged_and_redacted_gaps_do_not_deadlock(self):
+        # Code files with regex patterns, code assignments, switch cases, and doc placeholders
+        # must remain reviewable both in diffs and via --review-context.
+        validator = self.root / "validator.go"
+        validator.write_text(
+            'package service\n'
+            'var idTokenPattern = regexp.MustCompile(`\\b(?:finding-\\d+)\\b`)\n'
+            'var secretPatterns = []*regexp.Regexp{\n'
+            '\tregexp.MustCompile(`Bearer [A-Za-z0-9._-]{20,}`),\n'
+            '}\n'
+            'func norm(token string) string {\n'
+            '\tswitch token {\n'
+            '\tcase "token", "tokens":\n'
+            '\t\treturn "token"\n'
+            '\t}\n'
+            '\ttoken = strings.TrimSpace(token)\n'
+            '\treturn token\n'
+            '}\n'
+        )
+        self.git("add", "validator.go")
+        self.git("commit", "-qm", "add validator")
+        self.run_task("review-only", review_policy="strict")
+        # Change a safe code file AND a file containing synthetic credentials (omitted by privacy).
+        self.file.write_text("safe production change\n")
+        (self.root / "config_fixture.yaml").write_text("password: synthetic FAKE_SECRET_VALUE\n")
+        self.assertTrue(self.invoke(verification.verify)["green"])
+        self.begin("5")
+        self.invoke(verification.review_index, impacts=["behavior"])
+
+        # Default dispatch sees redaction gap on diff and still refuses to silently pass.
+        first = self.reserve("testing")
+        self.assertEqual(first["review_packet_v1"]["gaps"], ["diff"])
+        self.assertEqual(first["review_packet_v1"]["redaction_gaps"], ["diff"])
+        self.assertNotIn("FAKE_SECRET_VALUE", first["launch"]["task"])
+        self.assertEqual(self.submit(first, missing=["diff"])["status"], "partial")
+        self.discard(first)
+        hint = guidance.next_action(self.registry, self.task)
+        self.assertEqual(hint["brief"]["review_packet_v1"]["redaction_gaps"], ["diff"])
+
+        # Explicit --allow-redacted-gaps combined with --review-context on validator.go succeeds,
+        # never leaks secrets, and lets Step 5 complete cleanly.
+        for role in ("testing", "implementation", "quality", "documentation", "simplification"):
+            job = self.invoke(
+                dispatch.reserve, role=role, capabilities=capabilities(),
+                review_context=[dict(path="validator.go", first=1, last=12)],
+                allow_redacted_gaps=True,
+            )
+            self.assertNotIn("FAKE_SECRET_VALUE", job["launch"]["task"])
+            self.assertEqual(job["review_packet_v1"]["acknowledged_gaps"], ["diff"])
+            self.assertIn("Bearer [A-Za-z0-9._-]{20,}", job["launch"]["task"])
+            # Reviewer still cannot skip non-redacted context; missing=["context"] stays partial.
+            if role == "quality":
+                reply = json.loads(job["launch"]["task"])["reply"]
+                self.assertFalse(review_packet.assess(
+                    job["review_packet_v1"],
+                    json.dumps(dict(reply, missing=["diff", "context"], summary="Missing extra context.")),
+                )["complete"])
+            event = self.submit(job, missing=["diff"])
+            self.assertEqual(event["status"], "completed")
+            self.assertEqual(event["review_result_v1"]["acknowledged_gaps"], ["diff"])
+        self.end("5")
+
+    def test_allow_redacted_gaps_cannot_bypass_size_truncation(self):
+        self.start("".join(f"line {n}\n" for n in range(6200)))
+        with self.assertRaisesRegex(ValueError, "no redacted review gaps"):
+            self.invoke(dispatch.reserve, role="testing", capabilities=capabilities(), allow_redacted_gaps=True)

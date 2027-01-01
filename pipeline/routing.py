@@ -20,12 +20,12 @@ REVIEWS = {"plan-review", "external-review", "testing", "implementation", "quali
 
 def resolve_profile(profile):
     """Resolve a reusable child profile without granting task approval."""
-    if (not isinstance(profile, dict) or set(profile) not in ({"roles"}, {"roles", "presets"})
+    if (not isinstance(profile, dict) or not ({"roles"} <= set(profile) <= {"roles", "presets", "parent"})
             or not isinstance(profile["roles"], dict) or not profile["roles"]
             or profile["roles"].keys() - WRITERS - READERS - REVIEWS
             or not isinstance(profile.get("presets", {}), dict) or redact(profile) != profile):
         raise ValueError("invalid child routing profile")
-    return _resolve(profile["roles"], profile.get("presets", {}))
+    return _resolve(profile["roles"], profile.get("presets", {}), parent=profile.get("parent"))
 
 
 def global_routes(profile, path=None):
@@ -49,7 +49,7 @@ def global_routes(profile, path=None):
         return None
     if not isinstance(section, dict):
         raise ValueError(f"invalid global routing for profile {profile}")
-    routes = {k: section[k] for k in ("presets", "roles") if k in section}
+    routes = {k: section[k] for k in ("parent", "presets", "roles") if k in section}
     try:
         resolve_profile(routes)
     except ValueError as exc:
@@ -86,7 +86,21 @@ def global_compaction(profile, path=None):
     return dict(target=soft, hard=hard, priceCliff=cliff)
 
 
-def _resolve(approved, presets):
+def _parent_target(targets, parent):
+    if parent is None:
+        return dict(targets["astra"], options=targets["astra"]["options"].copy())
+    if isinstance(parent, str):
+        if parent not in targets:
+            raise ValueError("unsupported T3 preset")
+        target = targets[parent]
+        return dict(target, options=target["options"].copy())
+    if isinstance(parent, dict):
+        provider, model, options = t3._route(parent)
+        return dict(providerInstanceId=provider, model=model, options=options)
+    raise ValueError("invalid parent route")
+
+
+def _resolve(approved, presets, *, parent=None):
     targets = {name: dict(providerInstanceId=provider, model=model, options=options.copy())
                for name, (provider, model, options) in PRESETS.items()}
     for name, target in presets.items():
@@ -104,6 +118,10 @@ def _resolve(approved, presets):
         target = targets[name]
         return dict(target, options=target["options"].copy())
 
+    parent_target = _parent_target(targets, parent)
+    if isinstance(parent, str):
+        used.add(parent)
+
     roles = {}
     for role in sorted(WRITERS | READERS | REVIEWS):
         default = "astra" if role in WRITERS or role == "external-review" else "flash"
@@ -120,7 +138,7 @@ def _resolve(approved, presets):
     if presets.keys() - used:
         raise ValueError("unused T3 preset")
     authors = {roles[role][key]["model"] for role in WRITERS for key in ("primary", "fallback")
-               if key in roles[role]} | {t3._ASTRA[1]}
+               if key in roles[role]} | {parent_target["model"]}
     for role in REVIEWS:
         if roles[role].get("fallback", {}).get("model") in authors:
             raise ValueError("independent fallback cannot use author model")
@@ -134,15 +152,18 @@ def freeze(mode, routes=None, benchmark=False):
     approval = None
     if routes is None:
         targets, roles = _resolve({}, {})
+        parent_target = _parent_target(targets, None)
     else:
         if (not isinstance(routes, dict) or routes.get("approved") is not True
                 or not isinstance(routes.get("source"), str)
                 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", routes["source"])
                 or redact(routes["source"]) != routes["source"]):
             raise ValueError("expected explicit task route approval and source reference")
-        targets, roles = resolve_profile({k: v for k, v in routes.items() if k not in ("approved", "source")})
+        profile = {k: v for k, v in routes.items() if k not in ("approved", "source")}
+        targets, roles = resolve_profile(profile)
+        parent_target = _parent_target(targets, profile.get("parent"))
         approval = dict(source=routes["source"], roles=sorted(routes["roles"]))
-    return dict(mode=mode, fixed=fixed, parent=targets["astra"], roles=roles, approval=approval,
+    return dict(mode=mode, fixed=fixed, parent=parent_target, roles=roles, approval=approval,
                 review_packet_v1=True)
 
 
@@ -158,7 +179,8 @@ def diagnostics(capabilities, profile=None):
     if not isinstance(capabilities, dict):
         raise ValueError("expected T3 catalog")
     targets, roles = _resolve({}, {}) if profile is None else resolve_profile(profile)
-    return dict(parent=check(t3.validate_parent, capabilities),
+    parent_target = _parent_target(targets, None if profile is None else profile.get("parent"))
+    return dict(parent=check(t3.validate_parent, capabilities, parent_target),
                 providers={k: dict(target=v, **check(t3._bind, t3._route(v), capabilities))
                            for k, v in targets.items()}, defaults=roles)
 

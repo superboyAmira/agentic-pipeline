@@ -197,7 +197,7 @@ def _compact(diff, radius):
         yield f" ... {len(lines) - start - radius} unchanged lines omitted ...\n"
 
 
-def _material(registry, row, step, requirements, before, expanded):
+def _material(registry, row, step, requirements, before, expanded, *, redaction_gaps=None):
     task = row["task_id"]
     bound = before["review_context_v1"]
     if bound != context(registry, row, requirements):
@@ -211,6 +211,7 @@ def _material(registry, row, step, requirements, before, expanded):
     if bound["plan"]:
         parts["plan"] = read_task_artifact(registry, task, bound["plan"], kind="plan")
     gaps = [] if bound["check"] else ["checks"]
+    redacted = []
     if step["name"] != "3":
         index = json.loads(step["details"])["index"]
         material = json.loads(read_task_artifact(registry, task, index["artifact_id"], kind="index"))
@@ -222,16 +223,21 @@ def _material(registry, row, step, requirements, before, expanded):
         comparison = material["comparison"]
         if len(parts["files"]) != len(paths) or comparison["omitted"]:
             gaps.append("diff")
+            redacted.append("diff")
         if len(parts["files"]) != len(paths):
             gaps.append("files")
+            redacted.append("files")
         patch = comparison["patch"]
         # Older indexes may have masked only the assignment and concatenated
         # multiple layers. Compaction could erase the only remaining warning.
         if (paths and not patch) or sensitive_source(patch):
             gaps.append("diff")
+            redacted.append("diff")
             parts["diff"] = ""
         else:
             parts["diff"] = "".join(_compact(patch, 40 if expanded else 5))
+    if redaction_gaps is not None:
+        redaction_gaps.extend(redacted)
     return parts, gaps
 
 
@@ -282,14 +288,28 @@ def excerpts(details):
     return sections["excerpts"]
 
 
-def prepare(registry, row, step, details, info, requirements, prior, *, ranges=None, tree=None):
+def redaction_gaps(db, prior, before, lens):
+    for job in prior:
+        previous = json.loads(job["details"])
+        if previous.get("lens") != lens:
+            continue
+        if previous["before"] == before and previous.get("disposition"):
+            return list(previous.get("review_packet_v1", {}).get("redaction_gaps", ()))
+        break
+    return []
+
+
+def prepare(registry, row, step, details, info, requirements, prior, *, ranges=None, tree=None,
+            allow_redacted_gaps=False):
     """Build the actual T3 task after route authorization and the retry quota check."""
     role, lens = info["role"], details.get("lens")
     launch, before = details["launch"], details["before"]
     authority = routing.review_authority(requirements["routing_v1"], role, launch,
                                          info["route_v1"].get("fallback_for"))
     extra = amendment(registry.db, prior, before, lens)
-    parts, gaps = _material(registry, row, step, requirements, before, "context" in extra)
+    redacted = []
+    parts, gaps = _material(registry, row, step, requirements, before, "context" in extra,
+                            redaction_gaps=redacted)
     explicit = ranges is not None
     if explicit:
         parts["excerpts"] = _excerpts(row, before, tree, ranges)
@@ -307,13 +327,16 @@ def prepare(registry, row, step, details, info, requirements, prior, *, ranges=N
         body["arrival"] = DELIVERY
         body["rules"] = "After delivery as specified in arrival: " + RULES
     remaining = limit - 3072 - (len(DELIVERY) + 96 if scoped else 0)
+    truncated = []
     for key, value in parts.items():
         clean = _clean(value)
         if clean != value or REDACTED in safe_json(clean):
             gaps.append(key)
+            redacted.append(key)
         size = len(safe_json(clean).encode())
         if size > remaining and not explicit:
             gaps.append(key)
+            truncated.append(key)
             if isinstance(clean, str):
                 # Bound the JSON encoding as well as UTF-8, without splitting a code point.
                 start, end = 0, min(len(clean), remaining)
@@ -329,8 +352,12 @@ def prepare(registry, row, step, details, info, requirements, prior, *, ranges=N
         body["sections"][key] = clean
         remaining = max(0, remaining - len(safe_json(clean).encode()))
     body["gaps"] = sorted(set(gaps))
-    if explicit and gaps:
+    redacted_only = sorted(set(redacted) - set(truncated))
+    unacknowledged = sorted(set(body["gaps"]) - (set(redacted_only) if allow_redacted_gaps else set()))
+    if explicit and unacknowledged:
         raise ValueError("incomplete or unsafe expanded review packet")
+    if allow_redacted_gaps and not redacted_only:
+        raise ValueError("no redacted review gaps to acknowledge")
     digest = layers_digest(body)
     body["reply"] = dict(packet=digest, covered=sorted(set(sections) - set(gaps)),
                          missing=body["gaps"], tools=[], summary="...")
@@ -338,8 +365,12 @@ def prepare(registry, row, step, details, info, requirements, prior, *, ranges=N
     if len(task.encode()) > limit or json.loads(task) != body or redact(task) != task:
         raise ValueError("unsafe or oversized review packet")
     launch["task"] = task
-    details["review_packet_v1"] = info["review_packet_v1"] = dict(
-        digest=digest, required=sections, gaps=body["gaps"], expanded=explicit or bool(extra))
+    packet = dict(digest=digest, required=sections, gaps=body["gaps"], expanded=explicit or bool(extra))
+    if redacted_only:
+        packet["redaction_gaps"] = redacted_only
+    if allow_redacted_gaps:
+        packet["acknowledged_gaps"] = redacted_only
+    details["review_packet_v1"] = info["review_packet_v1"] = packet
     if scoped:
         info["review_packet_v1"]["delivery_v1"] = "t3_thread_read"
     info["launch_digest"] = layers_digest(launch)
@@ -462,6 +493,7 @@ def assess(packet, summary, *, legacy=False, reads=0):
     """Project only bounded section identifiers. No text can grant extra access."""
     required = packet["required"]
     missing = set(packet["gaps"])
+    acknowledged = set(packet.get("acknowledged_gaps", ()))
     invalid = dict(complete=False, missing=required)
     if (legacy or not isinstance(summary, str) or not summary.strip()
             or len(summary.encode()) > 16384 or REDACTED in summary):
@@ -482,4 +514,8 @@ def assess(packet, summary, *, legacy=False, reads=0):
         missing.update(reply["missing"])
     except (ValueError, RecursionError):
         return invalid
-    return dict(complete=not missing, missing=sorted(missing))
+    unacknowledged = missing - acknowledged
+    result = dict(complete=not unacknowledged, missing=sorted(unacknowledged))
+    if acknowledged:
+        result["acknowledged_gaps"] = sorted(acknowledged)
+    return result

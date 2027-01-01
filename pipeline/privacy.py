@@ -31,13 +31,38 @@ _SOURCE_KEY = re.compile(
 _ASSIGNMENT = re.compile(
     r"""(?ix)(?<![\w.-])([\w.-]*(?:pass(?:word|wd|phrase)|secret|token|api[-_ ]?key|"""
     r"""private[-_ ]?key|access[-_ ]?key|credential|authorization|cookie)[\w.-]*"""
-    r"""["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&}]+)"""
+    r"""["']?[ \t]*[:=][ \t]*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&}]+)"""
+)
+_CODE_RHS = re.compile(
+    r"""^(?:[\[\]{}()*&]|"""
+    r"""[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*\(|"""
+    r"""(?:[\w.:-]*<[^>\s]+>|[\w.:-]*%[a-z])[\]`"')]*$|"""
+    r"""`[^`]*(?:\\b|\(\?[:imsU-])[^`]*`?$|"""
+    r"""(?:true|false|nil|null|none|undefined)(?:$|[)\],;]))""",
+    re.I,
 )
 _TOKEN = re.compile(
-    r"(?i)\b(?:bearer\s+[^\s,;\"']+|(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|"
+    r"(?i)\b(?:bearer\s+[a-z0-9._~+/=-]+|(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|"
     r"AKIA|ASIA|AIza)[a-z0-9_-]{8,}|eyJ[\w-]+\.[\w-]+\.[\w-]+)"
 )
 _URL = re.compile(r"(://)[^/\s@]+@")
+
+
+def _is_code_rhs(rhs: str) -> bool:
+    if not rhs or rhs[0] in ("'", '"'):
+        return False
+    return bool(_CODE_RHS.search(rhs))
+
+
+def _sub_assignment(match: re.Match) -> str:
+    prefix, rhs = match.group(1), match.group(2)
+    if _is_code_rhs(rhs):
+        return match.group(0)
+    return prefix + REDACTED
+
+
+def _has_secret_assignment(line: str) -> bool:
+    return any(not _is_code_rhs(m.group(2)) for m in _ASSIGNMENT.finditer(line))
 
 
 def unique_fields(pairs):
@@ -79,7 +104,7 @@ def redact(value):
         text = _HEADER.sub(r"\1: " + REDACTED, text)
         text = _TOKEN.sub(REDACTED, text)
         text = _URL.sub(r"\1" + REDACTED + "@", text)
-        text = _ASSIGNMENT.sub(r"\1" + REDACTED, text)
+        text = _ASSIGNMENT.sub(_sub_assignment, text)
         # The index builder checks each Git patch separately and omits every
         # layer of the path on this sentinel. Never retain scalar continuations.
         if value.startswith("diff --git ") and (REDACTED in text or _SOURCE_KEY.search(value)):
@@ -102,7 +127,7 @@ def redact_output(text: str) -> str:
     """Mask complete log lines, including assignment values containing spaces."""
     return redact("".join(
         REDACTED + ("\n" if line.endswith("\n") else "")
-        if _HEADER.search(line) or _ASSIGNMENT.search(line) else line
+        if _HEADER.search(line) or _has_secret_assignment(line) else line
         for line in text.splitlines(keepends=True)
     ))
 

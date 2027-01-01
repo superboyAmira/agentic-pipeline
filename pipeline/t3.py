@@ -67,12 +67,50 @@ def _route(target):
     return provider, model, options.copy()
 
 
+def execution_aliases(target) -> tuple[str, ...]:
+    """Return provider-native execution model aliases for an exact pinned target.
+
+    T3's orchestrator_capabilities does not currently advertise execution aliases,
+    so derive only exact, lossless provider-native forms without hardcoding model names:
+    - Antigravity: `<model>-<thought_level>` for any model with a string `thought_level`.
+    - OpenCode: gateway-unprefixed `<rest>` when pinned as `opencode/<rest>` or `openrouter/<rest>`.
+    """
+    provider = target.get("providerInstanceId")
+    driver = target.get("driverKind", provider)
+    model = target.get("model")
+    if not isinstance(provider, str) or not isinstance(model, str) or not model or driver != provider:
+        return ()
+    options = _options(target.get("options"))
+    aliases = []
+    if provider == "antigravity":
+        level = options.get("thought_level")
+        if isinstance(level, str) and level and not model.endswith("-" + level):
+            aliases.append(f"{model}-{level}")
+    elif provider == "opencode":
+        for prefix in ("opencode/", "openrouter/"):
+            if model.startswith(prefix) and len(model) > len(prefix):
+                aliases.append(model[len(prefix):])
+                break
+    return tuple(aliases)
+
+
 def execution_alias(target):
-    """Antigravity can include the thought level in the execution ID only."""
-    if (target.get("providerInstanceId") == "antigravity" and target.get("driverKind", "antigravity") == "antigravity"
-            and target.get("model") == "gemini-4-neon"
-            and _options(target.get("options")) == {"thought_level": "high"}):
-        return "gemini-4-neon-high"
+    """Return the primary provider-native execution alias, or None."""
+    aliases = execution_aliases(target)
+    return aliases[0] if aliases else None
+
+
+def _matches_executed(target: dict, executed: str) -> bool:
+    model = target["model"]
+    if executed == model or executed in execution_aliases(target):
+        return True
+    provider = target.get("providerInstanceId")
+    driver = target.get("driverKind", provider)
+    if (provider == "claudeAgent" and driver == "claudeAgent"
+            and isinstance(executed, str)
+            and re.fullmatch(re.escape(model) + r"-\d{8}", executed)):
+        return True
+    return False
 
 
 def validate_observed(target: dict, observed: dict) -> str | None:
@@ -95,7 +133,7 @@ def validate_observed(target: dict, observed: dict) -> str | None:
         del options["cyberAccessProgram"]
     if options != expected:
         raise ValueError("T3 options mismatch")
-    if executed is not None and executed != target["model"] and executed != execution_alias(target):
+    if executed is not None and not _matches_executed(target, executed):
         raise ValueError("T3 route mismatch: executedModel")
     return executed
 
@@ -171,13 +209,15 @@ def _bind(route, capabilities):
     return {"providerInstanceId": provider, "model": model, "options": options.copy()}
 
 
-def validate_parent(capabilities: dict) -> dict:
-    """Require an Astra parent. T3 can omit the implicit default service tier."""
+def validate_parent(capabilities: dict, expected: dict | None = None) -> dict:
+    """Validate the inherited T3 parent route (defaulting to Astra when unspecified)."""
     if not isinstance(capabilities, dict):
         raise ValueError("missing T3 capabilities")
-    parent = _bind(_ASTRA, capabilities)
+    route = _ASTRA if expected is None else _route(expected)
+    parent = _bind(route, capabilities)
     options = _options(capabilities.get("inheritedOptions")).copy()
-    options.setdefault("serviceTier", "default")
+    if parent["providerInstanceId"] == "codex" and parent["options"].get("serviceTier") == "default":
+        options.setdefault("serviceTier", "default")
     validate_observed(parent, {"providerInstanceId": capabilities.get("inheritedProviderInstanceId"),
                                "model": capabilities.get("inheritedModel"), "options": options})
     return parent
@@ -216,7 +256,7 @@ def checkout(raw):
 
 
 def launch(role: str, request_id: str, capabilities: dict, *, full_access=False, auto=True, target=None,
-           isolation="shared") -> dict:
+           isolation="shared", parent=None) -> dict:
     """Build an automatic launch without overriding an explicit access restriction."""
     if not isinstance(role, str) or role not in _WRITERS | _REVIEWERS | _SUPPORT | {"parent", "planner"}:
         raise ValueError("unknown T3 role")
@@ -226,9 +266,9 @@ def launch(role: str, request_id: str, capabilities: dict, *, full_access=False,
     if (auto is not True or full_access is not False
             or isolation != "shared" and (isolation != "worktree" or role != "implementer")):
         raise ValueError("invalid T3 access choice")
-    parent = validate_parent(capabilities)
+    parent_target = validate_parent(capabilities, expected=parent)
     if target is None:
-        target = parent if role in _WRITERS | _INDEPENDENT | {"parent", "planner"} else _bind(_FLASH, capabilities)
+        target = parent_target if role in _WRITERS | _INDEPENDENT | {"parent", "planner"} else _bind(_FLASH, capabilities)
     else:
         if role == "parent":
             raise ValueError("invalid pinned T3 access")
