@@ -63,6 +63,52 @@ criteria block item acceptance or final delivery. Report noncritical gaps.
 Use `ap evals mutate --suite regression` only as a bundled sensitivity check.
 It cannot prove coverage of the checkout or replace the parent gate.
 
+## Boundary checks
+
+When the project opts in, inspect its trusted adapter and expected results
+before starting. A mandatory step in the repository's `.llm/verify.json`
+can look like this.
+
+```json
+{"steps":[{"name":"edges","cmd":"python3 -B adapter.py","blocking":true,"boundary":"oracle.json"}]}
+```
+
+Keep all other required checks. The oracle path is checkout-relative and
+pinned automatically. Include it if specifying `protected_inputs`.
+Inspect `ap boundary-cases` for the full ordered JSON batch sent to the
+adapter on stdin. Exercise the real project operation for every case.
+For example, with a project wrapper `render(rows, fail_output)` in scope,
+the adapter can end with
+
+```python
+import json
+import sys
+results = [render(c["rows"], c["fail_output"]) for c in json.load(sys.stdin)]
+print(json.dumps(results))
+```
+
+Return one JSON array in order, exit zero and keep stderr empty. Map
+invalid input and simulated output failures to testable results. Compare
+against an independently authored UTF-8 JSON object with exactly one
+expected result per name. The cases are `repeat` (first and last),
+`conflict`, `duplicate`, `overlap`, `escaping` (including control characters),
+`empty`, `invalid`, `large` (1024 rows) and `output_failure`. Keep the oracle,
+expanded expected array and response each within 16 KiB. Summarize large
+results consistently. Normal command policy, timeout and input pins apply.
+
+Full `mutate verify` runs the adapter when it reaches the configured step.
+An earlier blocking failure skips it and produces no boundary results or
+replay. Missing, stale or mismatched proof blocks approval. With authorization use
+`mutate verify --save-regressions` on a full run to preserve a confirmed
+mismatch on unchanged inputs. Only a recorded mismatch with a `regression`
+artifact ID has a replay. Inspect the failed case names. Read the private
+replay batch via
+`ap artifact "$id" --name "regression-$verification_id.json"` using the
+returned verification ID. Feed the decoded `content` string to the adapter
+on stdin for authorized reproduction. Keep the full order to expose state
+leaks. The CLI writes no regression file into the checkout. Reverify fully
+after repair. Projects without this step retain their existing checks.
+
 ## Common gates
 
 1. Read `ap stage-report "$id"`. Use `mutate start 4` for a new step (replace
@@ -192,9 +238,9 @@ Apply these rules to every Files path and writer `--file` argument.
   be untouched and match the unfinished section numbers in order.
   Run full verification on the initial plan. Then reserve two independent
   `plan-review` attempts with distinct host tasks, one `--lens completeness`,
-  one `--lens scope`. Use the prepared
-  [review packets](roles.md#review-packets) for both. Where needed, include
-  parent-approved source ranges via `dispatch --review-context`. Hold inputs stable
+  one `--lens scope`. Use [review-batch](roles.md#review-commands) for both
+  or `review-prepare --review-context` per lens to override automatic
+  excerpts with parent-approved source ranges. Hold inputs stable
   through both reports. Adjudicate findings against the current plan. When
   changes are needed and jobs are idle, use
   `mutate plan --revise --plan "$replacement"`. This consumes one revision
@@ -334,17 +380,13 @@ before `accept-group`. Never reapply the patches.
   verification. A later green check cannot authorize extra edits.
   Never rerun accepted items. A direct quick fix with no attempts is accepted
   by finish after verification.
-- **4.5** Audit the integrated diff and edge cases against the goal. Repair
-  regressions within scope, run the full gate and summarize remaining risk.
-- **5** Run all five lenses in roles.md. **6** Run dedicated `smells`.
+- **4.5** Audit the integrated diff and edge cases against the goal. Inspect
+  configured [boundary checks](#boundary-checks). Repair regressions within
+  scope, run the full gate and summarize remaining risk.
+- **5** Cover all five lenses in roles.md. **6** Run dedicated `smells`.
   **7** Run independent `external-review`. **8** Run fresh `implementation`
   and `quality` reviews focused on integration and unresolved risks.
-  Start each on green evidence. Use [review packets](roles.md#review-packets)
-  without tools for every lens. Only a marked Astra external review can
-  [retrieve its truncated incoming message](roles.md#truncated-external-review).
-  Bind that delivery on the running receipt and prove the actual pages at settlement. Prefer direct
-  launch. Both delivery methods require the exact `launch.task` and a fresh
-  reviewer per attempt. While idle, before the first dispatch in
+  Start each on green evidence. While idle, before the first dispatch in
   each round, build the index using the review-only range rules above when
   applicable. Use `mutate review-index --impact behavior` for behavior changes
   (other impacts include logic, contract, refactor, docs and broad).
@@ -353,12 +395,13 @@ before `accept-group`. Never reapply the patches.
   (skip-worktree) block review. Preserve edits and stop for resolution.
   Inspect the private patch, omissions, paths, untracked files and delta via
   `ap artifact "$id"` and `ap artifact "$id" --name "$name"`.
-  For unchanged dependencies missing from the comparison, select exact
-  source lines under the task and plan permissions and include them on
-  the first dispatch or a permitted retry using
-  [`--review-context`](roles.md#review-packets). Inspect the resulting
-  `excerpts` and require coverage. A reviewer can flag material gaps but
-  cannot authorize paths. Unrelated unknowns are outside the assigned lens.
+  Check `ap review-next "$id"`, decide any [Step 5 carry](#step-5-review-policy),
+  then [reserve and deliver](roles.md#review-commands) each missing packet.
+  Require a fresh child per attempt. Inspect automatic `excerpts` and
+  check facts. For missing dependencies use authorized source lines via
+  [`--review-context`](roles.md#review-packets). A reviewer can flag gaps
+  but cannot authorize paths. At Step 7 inspect concrete counterexamples,
+  predicted versus expected behavior and missing regression tests.
   Preserve retry limits, current checks and the full change under review.
   Reviewer dispatch and finish require the active step's index matching
   task, run, HEAD, fingerprint and configuration. After takeover or changed
@@ -367,14 +410,53 @@ before `accept-group`. Never reapply the patches.
   Suggested lenses help focus attention. Every required role needs current
   evidence even when the delta looks narrow.
 
-Strict is the default. Strict and critical require fresh reviewers. Only an
-explicit creation policy of `standard` (documentation or simplification)
-or `extended` (documentation) permits one-step carry at step 5. Inspect
+### Step 5 review policy
+
+Strict is the default. Strict and critical require fresh reviewers. A
+creation policy of `standard` (documentation or simplification)
+or `extended` (documentation) permits one-step carry at Step 5. Inspect
 the previous authenticated reviewer and both complete ordinary indexes
 in the same run. The prior scope and dependencies must be unchanged except
 for a proven, unstaged leading Python comment change outside that scope.
 Reverify, rebuild with `mutate review-index --impact comment`, then, if
 eligible, use `mutate carry --role documentation --reason "$basis"`.
+
+`new --review-policy adaptive` is opt-in and unavailable for eval or
+`--benchmark`. The first round requires all roles. For a later narrow edit,
+run full verification and rebuild the index while idle. Include accurate
+`--impact` labels on both indexes, repeating for mixed edits. The union
+of labels and verified changes determines which roles must be fresh.
+
+| Supported delta | Minimum fresh review |
+| --- | --- |
+| `docs`, simple prose in README.md or Markdown under docs/ | documentation |
+| `tests`, assertion-only Python test functions in `test_*.py` at root or under `tests/` with unchanged imports | testing |
+| `refactor`, equivalent expression including extracting or inlining a returned local | quality, implementation |
+| `logic` or `behavior`, changed supported expression | quality, implementation, testing |
+
+Both comparisons must be against HEAD with at most 32 unstaged tracked
+regular file modifications, each at most 16 KiB. Expression proof covers
+one private arithmetic or comparison helper with a stable signature in a
+`_name.py` file at root or directly under src/, lib/ or internal/. Test
+imports must resolve to these tracked helpers. Calls require the matching
+number of integer literals.
+
+Even prose can supply public CLI output. For every impact, the pipeline
+checks all tracked files except the unchanged, pinned `.llm/verify.json`.
+Unchanged files also count toward the 32-file and 16 KiB limits. Alongside
+supported helpers, tests and prose, some stable Python numeric helpers
+and simple Go functions returning integer constants can remain in scope.
+Unknown consumers, including shell wrappers, require fresh reviews.
+Public, critical, ambiguous
+or unsupported changes require all roles. A critical index blocks later
+carry. Check the plan, configuration,
+original receipt and check, dependency hashes and current green evidence.
+Changed excerpt sources block reuse of the affected review.
+
+Inspect `eligible_carries` and `fresh_required` with `ap review-next "$id"`.
+For each justified eligible role explicitly run
+`mutate carry --role "$role" --reason "$basis"` before reserving children.
+Recheck `missing`. A subsequent verification invalidates carried credit.
 Do not chain carry, transfer it across a takeover or apply it to critical,
 uncertain or disputed impact. On refusal obtain a fresh review. Always keep
 mandatory reviewers independent and inspect remaining roles with
@@ -401,9 +483,11 @@ a plan revision at 3 or an authorized scoped fixer at 4, 4.5 or 5 through 9.
 Inspect the fix and reconcile all children. Start a new full verification
 after the finding, its latest confirmation and all repairs, including repair
 counter bumps, plan revisions and fixer results. Only then record `fixed`
-with green evidence. Rebuild any required index and rerun every mandatory
-review role on fresh packets bound to that verification. Open or confirmed
-findings block advancement.
+with green evidence. Rebuild any required index. At adaptive Step 5,
+ordinary confirmed findings marked `fixed` against this same verification
+can qualify for the carry procedure above. Critical or blocker findings
+require fresh reviews even after a fix. Rerun all roles without valid
+credit on fresh packets. Open or confirmed findings block advancement.
 
 Mark only genuine low-risk suggestions with
 `mutate finding --suggestion --severity minor --summary "$issue"`.
@@ -414,10 +498,12 @@ on unchanged inputs. Reassess after drift. Group duplicates with
 individually. Do not dispatch cosmetic-only fixes.
 
 Use `mutate bump --counter verify_repairs --reason "$cause"` before a repair
-cycle. Also count `task_retries` before retries and `review_rounds` before
-each review round. Limits per step are two retries, three repair cycles and
-three rounds. Plan revisions count automatically up to three. Respect tighter
-task limits. At exhaustion, checkpoint and report partial.
+cycle. Count `task_retries` for writers and legacy retries (two per step).
+New packet tasks use automatic [review retry accounting](roles.md#review-retries).
+Count `review_rounds` before each round. Repair cycles and review rounds
+each have a separate limit of three per step. Plan revisions count
+automatically up to three. Respect tighter task limits. At exhaustion,
+checkpoint and report partial.
 
 Keep HEAD, configuration and implementation unchanged through `finish 10`.
 Full, from-plan and eval bind them at `finish 8`. In pr-only, confirm the

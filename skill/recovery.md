@@ -111,10 +111,29 @@ are insufficient. Confirm old verification processes and writers are stopped.
 Check T3 notifications and authorized host records. `task_status` may be
 limited to tasks the original caller launched. Use an available authoritative
 lookup by clientRequestId or correlate the exact host receipt and run.
-A fresh thread may lack access. A missing receipt after `dispatch` can mean
+A fresh thread may lack access. A missing receipt after reservation can mean
 the launch succeeded. Without conclusive evidence, leave the reservation
 blocked and report which IDs and evidence are missing. Never redispatch,
 invent a host identity or treat a missing lookup as proof of non-dispatch.
+
+On active packet steps inspect `ap review-next "$id"` and compare `active`
+and `unresolved` with the host and recovery records. A failed `review-batch`
+can leave earlier reservations committed. Capture stdout even on exit 1.
+Reconcile those IDs before preparing more work. For verified delivery use
+the original [review-ingest phases](roles.md#verified-packet-delivery).
+Record every correlated setup settlement, even a reply other than `READY`.
+If activity is unavailable, submit only `receipt` and `arguments` with
+`--phase setup`. The command records identities and usage but returns an
+error. Rejected proof cannot later authorize a send. For a clean pending
+setup, an exact replay rechecks time, task usage and the remaining review
+reservation without charging twice. If metering elsewhere was incomplete,
+refresh it and replay the setup before sending. Only a successful setup
+returns `send`. Running ingestion uses the saved setup.
+Correlate setup and send with T3 before acting. If the host confirms the
+review was never sent, `not_dispatched` preserves setup usage. Missing
+counters remain unknown. Never reuse another child, clear its role with
+`freshContext`, invent submission proof or replay terminal activity.
+On takeover obtain fresh reviews against new verification and indexes.
 
 Follow T3 completion wakes without polling. `cancel_requested` acknowledges
 only a request. Keep the job outstanding. On continuation, if a notification
@@ -125,7 +144,7 @@ run, verify native settlement and reconcile the receipt and any effects
 before disposition or replacement. For a [dedicated review child](roles.md#review-packets)
 use the actual review task and run. A terminal `READY` proves only
 initialization. Never resend a packet to resolve uncertain delivery.
-For [marked external reviews](roles.md#truncated-external-review) check
+For [legacy marked external reviews](roles.md#truncated-external-review) check
 the original running delivery binding and the complete terminal activity
 before settlement. Never add a missing binding after the fact, replay
 scoped terminal evidence or adopt reads across generations. Settle
@@ -163,8 +182,9 @@ missing bindings. Non-null `runId`, `childRunId` and
   settlement after a cancellation request always require complete proof.
 - Keep independent operator proofs separate, without native settlement
   fields. Use `stopped` with the real `taskId` for proven termination, or
-  `not_dispatched` only for positive proof of an unbound pending intent
-  with no task, child thread, environment or run IDs. Neither proves completion.
+  `not_dispatched` only for positive proof that the pending launch was never
+  sent. Omit task, child thread, environment and run IDs from that proof,
+  including any IDs already recorded for READY setup. Neither proves completion.
 
 For every entry in `running_checks` across all runs, supply exactly one
 stopped proof in the same `--checks` array. Use only the three fields shown.

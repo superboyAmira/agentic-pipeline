@@ -6,7 +6,7 @@ from pathlib import Path
 import sqlite3
 import sys
 
-from . import guidance, operator_commands, routing, task_commands, workflow, workflow_commands
+from . import boundary, guidance, operator_commands, routing, task_commands, workflow, workflow_commands
 from .privacy import redact, safe_json
 from .registry import Registry, default_home, profiles, validate_profile
 
@@ -24,6 +24,7 @@ def parser():
     root.add_argument("--home", type=Path, help="Dedicated product directory outside project checkouts")
     root.add_argument("--profile", default="personal")
     commands = root.add_subparsers(dest="command", required=True)
+    commands.add_parser("boundary-cases", help="Print the deterministic boundary batch for project adapters")
     task_commands.register(commands, discover=operator_commands.discover)
     workflow_commands.register(commands)
     operator_commands.register(commands)
@@ -31,6 +32,8 @@ def parser():
 
 
 def execute(args, *, before_serve=None):
+    if args.command == "boundary-cases":
+        return boundary.cases()
     if args.command == "new" and args.mode not in workflow.ORDERS:
         raise ValueError("unsupported workflow mode")
     validate_profile(args.profile)
@@ -59,7 +62,7 @@ def execute(args, *, before_serve=None):
             if default.exists():
                 config = default
         return server.serve(target, args.profile, args.port, config)
-    if args.command in ("next", "reconcile", "execution", "preview-group"):
+    if args.command in ("next", "reconcile", "execution", "preview-group", "review-next", "review-summary"):
         with guidance.readonly(target, args.profile) as registry:
             return args.handler(registry, args)
     if args.command == "metering":
@@ -85,6 +88,7 @@ def main(argv=None, *, before_serve=None):
         result = execute(args, before_serve=before_serve)
         print(safe_json(result))
         if (args.command == "doctor" and not result["ok"]
+                or args.command == "review-batch" and "error" in result
                 or args.command in ("verify", "integrate") and result["status"] in ("fail", "stale")
                 or getattr(args, "action", None) in ("run", "suite", "mutate") and result["success"] is not True):
             return 1

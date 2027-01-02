@@ -6,11 +6,131 @@ import sqlite3
 from threading import Barrier
 from unittest.mock import patch
 
-from pipeline import analytics, budgets, dispatch, lifecycle, verification
+from pipeline import analytics, budgets, dispatch, guidance, lifecycle, verification
 from pipeline.registry import Registry
 from tests.legacy_execution import start_legacy
 from tests.test_dispatch import PipelineFixture
+from tests.test_reviews import PacketFixture
 from tests.test_t3 import capabilities, task
+
+
+class ReviewRetryTests(PacketFixture):
+    def hint(self):
+        return guidance.next_action(self.registry, self.task)
+
+    def review(self, **options):
+        return self.invoke(dispatch.reserve, role="testing", capabilities=capabilities(), **options)
+
+    def reopen(self):
+        self.registry.close()
+        self.registry = Registry(self.product)
+        self.db = self.registry.db
+
+    def test_mixed_failures_replay_and_new_inputs(self):
+        self.start(thread_id="parent")
+        job = self.review(review_transport="direct")
+        self.assertEqual(self.submit(job)["review_result_v1"]["violation"], "delivery")
+        self.discard(job)
+        self.assertEqual(self.hint()["review_retry"]["cause"], "delivery")
+
+        for reply, cause in ((dict(summary="invalid reply"), "invalid_reply"),
+                             (dict(missing=["context"]), "missing_evidence"),
+                             (dict(summary="still invalid"), "invalid_reply")):
+            job = self.review()
+            receipt = self.submit(job, **reply)
+            self.assertEqual(self.submit(job, **reply), receipt)
+            self.discard(job)
+            self.assertEqual(self.hint()["review_retry"]["cause"], cause)
+        rejected = receipt["review_result_v1"]
+        self.assertEqual(rejected, dict(complete=False, missing=[], violation="invalid reply"))
+        self.reopen()
+        hint = self.hint()
+        self.assertEqual(hint["next_action"], "inspect_retry_inputs")
+        self.assertEqual(hint["review_retry"]["remaining"], dict(delivery=3, invalid_reply=1, missing_evidence=2))
+        self.assertIn("reinforced reply", hint["review_retry"]["strategy"])
+        with self.assertRaisesRegex(ValueError, "changed strategy"):
+            self.review()
+        job = self.review(retry_reason="Ask for strict JSON with bare fields")
+        self.assertIn("Omit Markdown fences", job["launch"]["task"])
+        self.submit(job, summary="invalid after clarification")
+        self.discard(job)
+        self.assertEqual(self.hint()["next_action"], "checkpoint_budget_exhausted")
+        with self.assertRaisesRegex(ValueError, "retry budget exhausted for invalid_reply"):
+            self.review()
+
+        self.invoke(verification.verify)
+        self.invoke(verification.review_index)
+        self.assertEqual(self.hint()["next_action"], "dispatch")
+        self.assertEqual(self.submit(self.review())["status"], "completed")
+
+    def test_delivery_requires_a_verified_strategy_change_and_has_three_retries(self):
+        self.start(thread_id="parent")
+        for _ in range(2):
+            job = self.review(review_transport="direct")
+            self.submit(job)
+            self.discard(job)
+        self.assertEqual(self.hint()["next_action"], "inspect_retry_inputs")
+        with self.assertRaisesRegex(ValueError, "change review transport"):
+            self.review(review_transport="direct", retry_reason="Try the same launch again")
+        with self.assertRaisesRegex(ValueError, "change review transport"):
+            self.review(retry_reason="Use the legacy receipt")
+        for method, reason in (("ready", "Start a verified READY setup"), ("direct", "Use one exact launch")):
+            job = self.review(review_transport=method, retry_reason=reason)
+            self.submit(job)
+            self.discard(job)
+        self.assertEqual(self.hint()["next_action"], "checkpoint_budget_exhausted")
+        with self.assertRaisesRegex(ValueError, "retry budget exhausted for delivery"):
+            self.review(review_transport="ready", retry_reason="Start a new READY setup")
+
+    def test_explicit_default_aggregate_and_old_tasks_remain_capped(self):
+        self.start(budgets={"max_retries_per_task": 2})
+        self.assertEqual(lifecycle.requirements(self.registry, self.task)["review_retries_v1"],
+                         dict(version=1, aggregate=2))
+        self.check_aggregate()
+
+    def test_verified_task_requires_retry_policy_in_creation_event(self):
+        record = lifecycle._record
+
+        def incomplete(registry, db, row, kind, details, current=None):
+            if kind == "new":
+                del details["review_retries_v1"]
+            return record(registry, db, row, kind, details, current)
+
+        with patch.object(lifecycle, "_record", side_effect=incomplete):
+            self.new("--mode", "quick")
+        with self.assertRaisesRegex(ValueError, "unverified review retry requirements"):
+            lifecycle.requirements(self.registry, self.task)
+
+    def test_pre_version_packet_task_still_uses_legacy_aggregate(self):
+        record = lifecycle._record
+
+        def legacy(registry, db, row, kind, details, current=None):
+            if kind == "new":
+                old = dict(row["details"])
+                old.pop("review_retries_v1")
+                db.execute("UPDATE tasks SET details=? WHERE id=?", (json.dumps(old), row["task_id"]))
+                details.pop("review_retries_v1")
+                _, details["requirements_digest"] = lifecycle._requirements(old)
+            return record(registry, db, row, kind, details, current)
+
+        with patch.object(lifecycle, "_record", side_effect=legacy):
+            self.start()
+        self.assertNotIn("review_retries_v1", lifecycle.requirements(self.registry, self.task))
+        self.check_aggregate()
+        self.assertNotIn("review_retry", self.hint())
+
+    def check_aggregate(self):
+        job = self.review()
+        self.report(job, status="failed")
+        self.discard(job)
+        for reply in (dict(summary="malformed reply"), dict(missing=["context"])):
+            job = self.review()
+            self.submit(job, **reply)
+            self.discard(job)
+        self.reopen()
+        self.assertEqual(self.hint()["next_action"], "checkpoint_budget_exhausted")
+        with self.assertRaisesRegex(ValueError, "retry budget"):
+            self.review()
 
 
 class BudgetTests(PipelineFixture):

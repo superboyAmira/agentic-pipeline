@@ -7,7 +7,7 @@ import shlex
 from copy import deepcopy
 from pathlib import Path
 
-from . import acceptance, policy
+from . import acceptance, boundary, policy
 from .privacy import sensitive_name
 
 
@@ -334,6 +334,14 @@ def _layer(source, label: str) -> dict:
             fields = {"name", "cmd", "timeout", "requires", "optional", "blocking"}
             if field == "local_checks":
                 fields.add("paths")
+            if "boundary" in step:
+                if (label != "repository" or field != "steps" or step.get("blocking") is not True
+                        or step.get("optional") or "inventory" in step):
+                    raise ValueError("boundary requires a mandatory blocking repository step")
+                fields.update(("boundary", "protected_inputs"))
+                step.setdefault("protected_inputs", [step["boundary"]])
+                if step["boundary"] not in _protected_inputs(step):
+                    raise ValueError("boundary oracle must be a protected input")
             if field == "steps" and "inventory" in step:
                 fields.add("inventory")
                 if step.get("optional"):
@@ -736,13 +744,19 @@ def _script_inputs(root, commands):
 INVENTORY_PIN = hashlib.sha256(b"project.inventory.v1").hexdigest()
 
 
-def protected_digest(root, step):
-    """Bind a named inventory to its scripts and explicitly listed test sources and data."""
+def protected_digest(root, step, *, oracle=None):
+    """Bind protected checks to scripts and data, retaining the exact oracle used if requested."""
     files = []
     for name in _protected_inputs(step):
         path = _relative(root, root, name)
         if not path.is_file():
             raise ValueError("missing protected verification input")
+        if name == step.get("boundary"):
+            digest, expected = boundary.oracle(path)
+            files.append((name, digest, boundary.SUITE))
+            if oracle is not None:
+                oracle.update(expected)
+            continue
         try:
             with path.open("rb") as source:
                 files.append((name, hashlib.file_digest(source, "sha256").hexdigest()))

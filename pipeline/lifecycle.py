@@ -58,6 +58,11 @@ def budget_limits(budgets):
     return {**BUDGET_DEFAULTS, **normalized}
 
 
+def _review_retries(budgets, limits):
+    explicit = any(BUDGET_ALIASES.get(key, key) == "max_retries" for key in budgets)
+    return dict(version=1, aggregate=limits["max_retries"] if explicit else None)
+
+
 class _Occupied(ValueError):
     """Another task won the checkout between selection and reservation."""
 
@@ -258,7 +263,7 @@ def _requirements(details):
     if not isinstance(details, dict) or not all(key in details for key in fields):
         raise ValueError("missing task requirements")
     values = {key: details[key] for key in fields}
-    for key in ("acceptance", "review_policy", "routing_v1", "execution"):
+    for key in ("acceptance", "review_policy", "routing_v1", "execution", "review_retries_v1"):
         if key in details:
             values[key] = details[key]
     encoded = json.dumps(values, sort_keys=True, ensure_ascii=False, allow_nan=False)
@@ -301,6 +306,15 @@ def requirements(registry, task_id):
                 or policy.get("approval") and ("routing_v1" not in values or policy["mode"] != row["mode"])):
             raise ValueError("unverified task routing requirements")
         values["routing_v1"] = policy
+    if "review_retries_v1" in values or "review_retries_v1" in creation:
+        retries = _review_retries(values["budgets"], budget_limits(values["budgets"]))
+        if values.get("review_retries_v1") != retries:
+            raise ValueError("unverified review retry requirements")
+        if creation.keys() == {"host_action"}:
+            # Pre-digest creation evidence authorizes only the legacy aggregate cap.
+            del values["review_retries_v1"]
+        elif not verified or creation.get("review_retries_v1") != retries:
+            raise ValueError("unverified review retry requirements")
     if not verified and ("acceptance" in values or "review_policy" in values):
         raise ValueError("unverified task acceptance requirements")
     return {"task_id": task_id, **redact(values), "verified": verified, "digest": digest if verified else None}
@@ -331,6 +345,8 @@ def new(registry, path: Path, goal, owner, *, mode="full", constraints=(), budge
     goal = _text(goal)
     if review_policy not in reviews.POLICIES:
         raise ValueError("unknown review policy")
+    if review_policy == "adaptive" and (mode == "eval" or benchmark):
+        raise ValueError("adaptive review is unavailable for eval and benchmark tasks")
     _label(mode, "mode")
     if not isinstance(constraints, (tuple, list)) or (items and plan is None):
         raise ValueError("expected constraints list and a plan for work items")
@@ -343,7 +359,8 @@ def new(registry, path: Path, goal, owner, *, mode="full", constraints=(), budge
     occupied = [r[0] for r in registry.db.execute(
         "SELECT w.path FROM workspaces w JOIN leases l ON l.workspace_id=w.id WHERE w.status='bound'")]
     details = {"goal": goal, "constraints": [_text(c) for c in constraints], "budgets": budgets or {},
-               "restrictions": restrictions, "execution": execution_policy.freeze(execution)}
+               "restrictions": restrictions, "execution": execution_policy.freeze(execution),
+               "review_retries_v1": _review_retries(budgets or {}, limits)}
     if routes is not None or benchmark:
         details["routing_v1"] = dict(routing.freeze(mode, routes, benchmark), limits=limits)
     if review_policy != "strict":
@@ -408,6 +425,7 @@ def _reserve(registry, details, path, owner, mode, plan, items, ttl, thread_id, 
         event = dict(host_action=proposal["handoff"], requirements_digest=digest,
                      execution=details["execution"],
                      review_policy=details.get("review_policy", reviews.policy("strict", mode)),
+                     review_retries_v1=details["review_retries_v1"],
                      routing_v1=policy, pins_digest=settings.layers_digest(pins))
         if current:
             event["baseline_digest"] = settings.layers_digest(details["verification_requirements"])

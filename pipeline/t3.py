@@ -153,6 +153,14 @@ def validate_access(host, details, *, check_changes=True):
         raise ValueError("read-only T3 host reported changes")
 
 
+def clean_review(host, run):
+    """Require explicit clean, exact-run evidence in addition to native settlement."""
+    return (host.get("status") == "completed" and host.get("runtimeMode") == "auto"
+            and host.get("interactionMode") == "plan" and host.get("permissionWaits") == []
+            and host.get("changedFiles") == []
+            and all(host[k] == run for k in RUN_IDS if host.get(k) is not None))
+
+
 def terminal_result(host):
     """Translate native termination without treating an interruption as success."""
     status = host.get("status")
@@ -172,7 +180,7 @@ def validate_status(host: dict, status: str) -> None:
     if "failureKind" in host and (host["failureKind"] != "provider" or host.get("status") != "failed"):
         raise ValueError("invalid T3 host failure evidence")
     if status == "running":
-        if "status" in host and host["status"] not in ("queued", "starting", "running", "waiting"):
+        if "status" in host and host["status"] not in ("preparing", "queued", "starting", "running", "waiting"):
             raise ValueError("contradictory T3 host status")
         return
     # A completed turn can deliver partial work. An interruption is a failure.

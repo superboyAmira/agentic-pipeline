@@ -214,7 +214,8 @@ def start(registry, task_id, owner, generation, step):
         return event
 
 
-def review_coverage(registry, row, active, current, *, reused=None, source=usage._AUTO):
+def review_coverage(registry, row, active, current, *, reused=None, source=usage._AUTO, credited=None,
+                    eligible=None):
     if source is usage._AUTO:
         source = usage.observations(registry, row["task_id"])
     step = active["name"]
@@ -237,9 +238,21 @@ def review_coverage(registry, row, active, current, *, reused=None, source=usage
         elif job["role"] in dispatch.ROLES.get(step, ()) and host not in hosts:
             hosts.add(host)
             done.add(job["role"])
+        else:
+            continue
+        if credited is not None:
+            credited.append((job, details))
     if step == "5" and versioned:
-        for role in ("documentation", "simplification"):
-            if role not in done and reviews.carried(registry, row, active, current, role, source):
+        adaptive = versioned["level"] == "adaptive"
+        if adaptive:
+            proof = {k: current[k] for k in ("head", "fingerprint", "config", "run_id")}
+            proof["task_id"] = row["task_id"]
+            verification.require_index(registry, active, proof)
+            if verification.require_green(registry, proof) != current["review_context_v1"]["check"]["id"]:
+                raise ValueError("stale review verification evidence")
+        for role in dispatch.REVIEW["5"] if adaptive else ("documentation", "simplification"):
+            if role not in done and reviews.carried(registry, row, active, current, role, source,
+                                                    eligible=eligible if adaptive else None):
                 done.add(role)
                 if reused is not None:
                     reused.append(role)
@@ -260,15 +273,19 @@ def _review(registry, row, active, proof, source):
     if missing := sorted(set(required) - done):
         raise ValueError("missing fresh read-only evidence: " + ", ".join(missing))
     if step == "3":
-        latest = registry.db.execute("""SELECT kind FROM events WHERE task_id=? AND
-            ((kind='decision' AND json_extract(details,'$.scope')='plan') OR
-             (kind='agent_result' AND json_extract(details,'$.status')='completed' AND
-              json_extract(details,'$.request_id') IN
-                (SELECT request_id FROM agents WHERE step_id=? AND role='plan-review')))
-            ORDER BY id DESC LIMIT 1""", (row["task_id"], active["id"])).fetchone()
-        if not latest or latest["kind"] != "decision":
-            raise ValueError("approval must follow both current plan reviews")
+        require_plan_approval_order(registry.db, row["task_id"], active["id"])
     return current["fingerprint"]
+
+
+def require_plan_approval_order(db, task_id, step_id):
+    latest = db.execute("""SELECT kind FROM events WHERE task_id=? AND
+        ((kind='decision' AND json_extract(details,'$.scope')='plan') OR
+         (kind='agent_result' AND json_extract(details,'$.status')='completed' AND
+          json_extract(details,'$.request_id') IN
+            (SELECT request_id FROM agents WHERE step_id=? AND role='plan-review')))
+        ORDER BY id DESC LIMIT 1""", (task_id, step_id)).fetchone()
+    if not latest or latest["kind"] != "decision":
+        raise ValueError("approval must follow both current plan reviews")
 
 
 def _draft(registry, step, proof, verification_id):
@@ -333,7 +350,8 @@ def finish(registry, task_id, owner, generation, step, *, note):
     if step in REVIEWS:
         verification.require_index(registry, current, proof)
     source = usage.observations(registry, task_id) if step in dispatch.REVIEW or step == "-1" else usage._AUTO
-    reviewed = _review(registry, row, current, proof, source)
+    adaptive = step == "5" and row["details"].get("review_policy", {}).get("level") == "adaptive"
+    reviewed = None if adaptive else _review(registry, row, current, proof, source)
     if step == "8" and not terminal:
         details["implementation"] = _implementation(Path(row["path"]), proof, tree)
     if step in HANDOFF:
@@ -343,6 +361,8 @@ def finish(registry, task_id, owner, generation, step, *, note):
                     expected_fingerprint=proof["fingerprint"] if proof else reviewed) as (db, run):
         verification.unchanged(db, row)
         _clear(db, task_id, run)
+        if adaptive:
+            _review(registry, row, current, proof, source)
         if terminal or step == "4":
             usage.require_routes(registry, task_id, source=source)
         require_findings(db, task_id, proof)

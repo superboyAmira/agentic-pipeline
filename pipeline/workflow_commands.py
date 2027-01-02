@@ -2,7 +2,7 @@
 import argparse
 from pathlib import Path
 
-from . import dispatch, integration, receipts, reviews, usage, verification, workflow
+from . import dispatch, integration, receipts, review_commands, reviews, usage, verification, workflow
 from .task_commands import _call
 
 
@@ -58,24 +58,46 @@ def register(subparsers):
         parser = command(name, handler, "group_id", "reason")
         parser.add_argument("--group-id", required=True)
         parser.add_argument("--reason", required=True)
-    parser = command("dispatch", dispatch.reserve, "role", "capabilities", "host_workspace",
-                     "item_id", "files", "lens", "estimate", "retry_reason", "fallback_for",
-                     "review_context", "allow_redacted_gaps")
-    parser.add_argument("--review-context", action=_ReviewContext, metavar="JSON",
-                        help='Parent-selected tracked excerpts, e.g. [{"path":"main.go","first":1,"last":20}]')
-    parser.add_argument("--allow-redacted-gaps", action="store_true",
-                        help="Explicitly acknowledge privacy-redacted review packet gaps so review can settle")
-    parser.add_argument("--fallback-for", help="Disposed provider failure request ID")
-    parser.add_argument("--estimate", type=receipts.parse,
-                        help="JSON inputTokens, outputTokens and optional cachedInputTokens")
-    parser.add_argument("--retry-reason")
-    parser.add_argument("--host-workspace", type=Path, required=True,
-                        help="Absolute checkout root reported by the current T3 thread")
-    parser.add_argument("--role", required=True)
-    parser.add_argument("--lens", choices=dispatch.PLAN_LENSES)
-    parser.add_argument("--capabilities", type=receipts.parse, required=True)
-    parser.add_argument("--item-id")
-    parser.add_argument("--file", dest="files", action="append", default=[])
+    command("review-next", review_commands.next_review, readonly=True)
+    command("review-summary", review_commands.summary, readonly=True)
+    parser = command("review-ingest", review_commands.ingest, "request_id", "phase")
+    parser.add_argument("--request-id", required=True)
+    parser.add_argument("--phase", choices=("setup", "running", "terminal"), default="terminal")
+
+    fields = ("capabilities", "host_workspace", "estimate", "review_transport")
+    single = ("retry_reason", "fallback_for", "review_context", "allow_redacted_gaps")
+    for name, fn, extra in (
+        ("dispatch", dispatch.reserve, (*single, "role", "lens", "item_id", "files")),
+        ("review-prepare", review_commands.prepare, (*single, "role", "lens")),
+        ("review-batch", review_commands.prepare, ("batch",)),
+        ("review-retry", review_commands.prepare, (*single, "request_id")),
+    ):
+        parser = command(name, fn, *fields, *extra)
+        parser.add_argument("--review-transport", choices=("direct", "ready"),
+                            default=None if name == "dispatch" else "direct",
+                            help="Require verified direct or dedicated READY packet delivery")
+        parser.add_argument("--estimate", type=receipts.parse,
+                            help="JSON inputTokens, outputTokens and optional cachedInputTokens")
+        parser.add_argument("--host-workspace", type=Path, required=True,
+                            help="Absolute checkout root reported by the current T3 thread")
+        parser.add_argument("--capabilities", type=receipts.parse, required=True)
+        if name == "review-batch":
+            parser.set_defaults(batch=True)
+            continue
+        parser.add_argument("--review-context", action=_ReviewContext, metavar="JSON",
+                            help='Parent-selected tracked excerpts, e.g. [{"path":"main.go","first":1,"last":20}]')
+        parser.add_argument("--allow-redacted-gaps", action="store_true",
+                            help="Explicitly acknowledge privacy-redacted review packet gaps so review can settle")
+        parser.add_argument("--fallback-for", help="Disposed provider failure request ID")
+        parser.add_argument("--retry-reason")
+        if name == "review-retry":
+            parser.add_argument("--request-id", required=True)
+        else:
+            parser.add_argument("--role", required=name == "dispatch")
+            parser.add_argument("--lens", choices=dispatch.PLAN_LENSES)
+        if name == "dispatch":
+            parser.add_argument("--item-id")
+            parser.add_argument("--file", dest="files", action="append", default=[])
 
     command("refresh-usage", usage.refresh)
     parser = command("reconcile", receipts.inspect, "request_id", readonly=True)
@@ -106,10 +128,12 @@ def register(subparsers):
     parser.add_argument("--request-id", required=True)
     parser.add_argument("--reason", required=True)
 
-    parser = command("verify", verification.verify, "only", "local")
+    parser = command("verify", verification.verify, "only", "local", "save_regressions")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--only")
     group.add_argument("--local", action="store_true")
+    group.add_argument("--save-regressions", action="store_true",
+                       help="Preserve confirmed boundary mismatches as private task replay inputs")
     parser = command("interrupt-check", verification.interrupt, "verification_id", "reason")
     parser.add_argument("--verification-id", required=True)
     parser.add_argument("--reason", required=True)
@@ -121,7 +145,7 @@ def register(subparsers):
     parser.add_argument("--impact", dest="impacts", action="append", default=[])
 
     parser = command("carry", reviews.carry, "role", "reason")
-    parser.add_argument("--role", required=True, choices=("documentation", "simplification"))
+    parser.add_argument("--role", required=True, choices=dispatch.REVIEW["5"])
     parser.add_argument("--reason", required=True)
 
     parser = command("finding", workflow.finding, "severity", "summary", "agent_id", "path", "line",

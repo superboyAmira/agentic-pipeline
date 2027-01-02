@@ -59,7 +59,7 @@ owner=$(python3 -I -c 'import uuid; print(uuid.uuid4().hex)')
 ap new "$PWD" --goal 'Prevent duplicate invoice retries' --owner "$owner" \
   --thread-id "$thread_id" --environment-id "$environment_id" \
   --mode full --constraint 'Keep the public API stable' \
-  --budgets '{"max_agents":32,"max_parallel":3,"max_retries":2}'
+  --budgets '{"max_agents":32,"max_parallel":3}'
 ```
 
 Take `id`, `owner` and `generation` from the returned `task_id`, `owner` and
@@ -89,14 +89,20 @@ on Astra. Obtain explicit task-specific permission for delegation, auto
 runtime, private inputs and every transfer to a provider. Use the existing
 grant within its scope. Every launch, retry and fallback uses
 `runtimeMode: auto`. Host policies can still prompt. Never auto-approve a
-request or change host settings to avoid a prompt. For every reviewer,
-including plan lenses, forward the exact parent-prepared `launch.task`
-from dispatch. Prefer direct delivery. If T3 accepts only literal task
-strings and cannot insert the exact JSON, use the
-[dedicated child protocol](roles.md#review-packets). No reviewer shell.
-The only permitted tool use is [bounded retrieval](roles.md#truncated-external-review)
-of a marked, truncated external review message. Bind its IDs at launch.
-Follow the receipt rules for both methods. Read roles.md before choosing
+request or change host settings to avoid a prompt.
+
+For Step 3 and Steps 5 through 8 use the [review commands](roles.md#review-commands).
+Bind the real parent thread. After verification and any required index,
+inspect `ap review-next "$id"`, reserve with `mutate review-batch` or
+`mutate review-prepare`, submit each exact launch through T3 yourself and
+use `mutate review-ingest` for native evidence. Prefer direct delivery.
+If exact insertion requires a separate send, choose `--review-transport ready`
+at reservation and retain the verified role on that dedicated child.
+No reviewer shell. Only an eligible Codex reviewer may retrieve its own
+explicitly truncated packet under the [delivery rules](roles.md#verified-packet-delivery).
+Inspect `ap review-summary "$id"` and adjudicate findings yourself.
+Leave `max_retries` unset for [per-cause quotas](roles.md#review-retries).
+Read roles.md before choosing
 `new --routes` or `new --routes-file PATH --route-source REF`. Use `new --benchmark` for fixed benchmarks.
 Workflow eval and benchmark runs lock default routes. No override or
 fallback applies. Do not change roles or budgets on takeover.
@@ -166,7 +172,8 @@ remaining directory is unowned and blocks reinstallation. Inspect and
 preserve those files separately before retrying. Never force a replacement.
 
 Before rollback stop work and verify compatibility with every active
-profile. The installer refuses rollback while any task holds an execution
+profile. Finish tasks with new review policies or proof on a compatible
+release before downgrading. The installer refuses rollback while any task holds an execution
 group lease, including paused and expired reservations. It checks the
 default product root. Add `--registry-home "$product"` for **each** custom
 `--home`. Keep the current release until those tasks are closed.

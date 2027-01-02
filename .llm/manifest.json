@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated": "2026-12-30",
+  "generated": "2027-01-01",
   "module": "agentic-pipeline",
   "documents": [
     {
@@ -79,6 +79,18 @@
       "title": "Execution modes, autonomous review and result verification",
       "related": [
         "plan",
+        "workflow",
+        "roles",
+        "recovery"
+      ]
+    },
+    {
+      "id": "review-efficiency-plan",
+      "path": "docs/plans/20270101-review-efficiency.md",
+      "title": "Review efficiency and evidence",
+      "summary": "Verified packet delivery, retries, adaptive Step 5 review and boundary checks.",
+      "related": [
+        "readme",
         "workflow",
         "roles",
         "recovery"

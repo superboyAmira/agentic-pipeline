@@ -6,9 +6,10 @@ from pathlib import Path
 import re
 import stat
 
-from . import artifacts, batch, receipts, routing, workspace
+from . import artifacts, batch, checks, receipts, review_context, review_transport, routing, workspace
 from .artifacts import plan_id, read_task_artifact
 from .privacy import REDACTED, redact, redact_output, safe_json, sensitive_name, sensitive_source
+from .review_transport import exact as _exact, pages as _pages, sha as _sha
 from .settings import layers_digest
 
 INITIAL_BYTES = 48 * 1024
@@ -23,9 +24,10 @@ OBJECTIVES = {
     "documentation": "Check that documented behavior matches the current implementation.",
     "simplification": "Identify needless complexity and separate cosmetic suggestions.",
     "smells": "Inspect the current comparison for code smells and actionable risks.",
-    "external-review": "Independently review the current comparison and unresolved risks.",
+    "external-review": ("Independently review the current comparison and unresolved risks. "
+                        "Seek concrete counterexamples. Give minimal input, expected and predicted "
+                        "behavior, and the missing regression test for each defect."),
 }
-PAGE_SIZE = 20000
 DELIVERY = (
     "Only if T3 explicitly truncated this incoming JSON and supplied this child threadId and "
     "this user_message itemId, retrieve this message only via t3-code.t3_thread_read. "
@@ -68,23 +70,42 @@ def context(registry, row, requirements):
                 plan=plan_id(registry, row) if row["plan_path"] else None, check=check)
 
 
-def _checks(registry, task, check):
+def _checks(registry, task, check, *, before=None):
     if not check:
         return dict(status="unavailable")
-    result = json.loads(read_task_artifact(registry, task, check["artifact"], kind="check"))
-    if result["verification_id"] != check["id"] or layers_digest(result) != check["digest"]:
-        raise ValueError("stale review verification evidence")
+    if before is None:
+        result = json.loads(read_task_artifact(registry, task, check["artifact"], kind="check"))
+        if result["verification_id"] != check["id"] or layers_digest(result) != check["digest"]:
+            raise ValueError("stale review verification evidence")
+    else:
+        from .verification import review_result
+        result = review_result(registry, task, check, before)
+        if result is None:
+            return dict(status="unavailable")
     # No command strings, captured logs, environmental data or private paths.
     steps = []
     for step in result["steps"]:
         entry = dict(name=step["name"], status=step["status"])
+        if before is not None:
+            entry.update(checks.review_facts(step))
         if "inventory" in step:
             inventory = step["inventory"]
             entry["inventory"] = {k: inventory[k] for k in (
                 "runner", "collected", "executed", "passed", "failed", "skipped",
                 "valid", "complete", "cached", "truncated")}
         steps.append(entry)
-    return dict(status=result["status"], steps=steps, criteria=result["acceptance"]["criteria"])
+    criteria = result["acceptance"]["criteria"]
+    if before is not None:
+        criteria = [{key: item[key] for key in ("id", "step", "item", "critical", "status")} for item in criteria]
+    return dict(status=result["status"], steps=steps, criteria=criteria)
+
+
+def _context_name(name):
+    return (isinstance(name, str) and len(name.encode()) <= 512
+            and re.fullmatch(r"[\w./+@-]+", name)
+            and all(p and not p.startswith(".") and not sensitive_name(p) and not re.search(
+                r"(?i)passwd|passphrase|api[-_]?key|private[-_]?key|access[-_]?key|cookie|\.env$|\.log$", p)
+                    for p in name.split("/")))
 
 
 def _ranges(root, ranges):
@@ -95,11 +116,7 @@ def _ranges(root, ranges):
         if not isinstance(spec, dict) or spec.keys() != {"path", "first", "last"}:
             raise ValueError("expected path, first and last in review context")
         name, first, last = spec["path"], spec["first"], spec["last"]
-        if (not isinstance(name, str) or len(name.encode()) > 512
-                or any(p.startswith(".") or sensitive_name(p) or re.search(
-                    r"(?i)passwd|passphrase|api[-_]?key|private[-_]?key|access[-_]?key|cookie|\.env$|\.log$", p)
-                    for p in name.split("/"))
-                or not batch.valid_path(root, name)):
+        if not _context_name(name) or not batch.valid_path(root, name):
             raise ValueError("unsafe review context path")
         spans = grouped.setdefault(name, [])
         if (type(first) is not int or type(last) is not int or not 1 <= first <= last <= MAX_SOURCE_BYTES
@@ -197,7 +214,7 @@ def _compact(diff, radius):
         yield f" ... {len(lines) - start - radius} unchanged lines omitted ...\n"
 
 
-def _material(registry, row, step, requirements, before, expanded, *, redaction_gaps=None):
+def _material(registry, row, step, requirements, before, expanded, *, redaction_gaps=None, structured=False):
     task = row["task_id"]
     bound = before["review_context_v1"]
     if bound != context(registry, row, requirements):
@@ -207,10 +224,10 @@ def _material(registry, row, step, requirements, before, expanded, *, redaction_
                                    instructions=restrictions.get("instructions", []),
                                    required_steps=restrictions.get("required_steps", [])),
                  criteria=requirements.get("acceptance", {}),
-                 checks=_checks(registry, task, bound["check"]))
+                 checks=_checks(registry, task, bound["check"], before=before if structured else None))
     if bound["plan"]:
         parts["plan"] = read_task_artifact(registry, task, bound["plan"], kind="plan")
-    gaps = [] if bound["check"] else ["checks"]
+    gaps = ["checks"] if parts["checks"]["status"] == "unavailable" else []
     redacted = []
     if step["name"] != "3":
         index = json.loads(step["details"])["index"]
@@ -253,13 +270,20 @@ def _clean(value):
     return value
 
 
-def outcome(db, job):
-    """Use only the bounded terminal event, never a mutable child request or path."""
-    rows = db.execute("""SELECT json_extract(details,'$.review_result_v1') FROM events
-        WHERE task_id=? AND kind='agent_result' AND json_extract(details,'$.agent_id')=?
-        AND json_extract(details,'$.request_id')=?""",
+def terminal_event(db, job):
+    """Use the guarded terminal event, excluding launches, drafts and receipt replays."""
+    rows = db.execute("""SELECT e.details FROM events e JOIN agents a
+        ON a.task_id=e.task_id AND a.run_id=e.run_id AND a.generation=e.generation
+        WHERE e.task_id=? AND a.id=? AND a.request_id=? AND e.kind='agent_result'
+        AND json_extract(e.details,'$.agent_id')=a.id
+        AND json_extract(e.details,'$.request_id')=a.request_id
+        AND json_extract(e.details,'$.status')!='running'""",
         (job["task_id"], job["id"], job["request_id"])).fetchmany(2)
-    return json.loads(rows[0][0]) if len(rows) == 1 and rows[0][0] else {}
+    return json.loads(rows[0][0]) if len(rows) == 1 else {}
+
+
+def outcome(db, job):
+    return terminal_event(db, job).get("review_result_v1", {})
 
 
 def amendment(db, prior, before, lens):
@@ -300,7 +324,7 @@ def redaction_gaps(db, prior, before, lens):
 
 
 def prepare(registry, row, step, details, info, requirements, prior, *, ranges=None, tree=None,
-            allow_redacted_gaps=False):
+            allow_redacted_gaps=False, transport=None, reinforce_reply=False):
     """Build the actual T3 task after route authorization and the retry quota check."""
     role, lens = info["role"], details.get("lens")
     launch, before = details["launch"], details["before"]
@@ -309,26 +333,55 @@ def prepare(registry, row, step, details, info, requirements, prior, *, ranges=N
     extra = amendment(registry.db, prior, before, lens)
     redacted = []
     parts, gaps = _material(registry, row, step, requirements, before, "context" in extra,
-                            redaction_gaps=redacted)
+                            redaction_gaps=redacted, structured=bool(transport))
     explicit = ranges is not None
+    required_sources = set()
     if explicit:
         parts["excerpts"] = _excerpts(row, before, tree, ranges)
+    elif transport:
+        expanded = bool({"context", "excerpts"} & set(extra))
+        excerpts, missing, required_sources = review_context.select(
+            Path(row["path"]), before, parts, role, lens, tree, expanded, allowed=_context_name, read=_source)
+        if excerpts or required_sources or expanded:
+            parts["excerpts"] = excerpts
+        if missing:
+            gaps.append("context")
     elif "excerpts" in extra:
         raise ValueError("missing parent-selected review context")
     limit = MAX_BYTES if explicit or extra else INITIAL_BYTES
     binding = layers_digest([authority, row["task_id"], step["id"], info["request_id"], role, lens, before])
-    sections = sorted(parts)
     body = dict(version=1, binding=binding, role=role, step=step["name"], lens=lens,
                 objective=PLAN_LENSES.get(lens, OBJECTIVES[role]), limits=details["reservation_v1"],
                 rules=RULES, sections={}, gaps=[], requested=extra)
-    scoped = role == "external-review" and launch["target"] == requirements["routing_v1"]["parent"]
+    scoped = (review_transport.can_page(launch) if transport else
+              role == "external-review" and launch["target"] == requirements["routing_v1"]["parent"])
     if scoped:
         # safe_json sorts keys. Keep this instruction ahead of even a truncated preview.
         body["arrival"] = DELIVERY
         body["rules"] = "After delivery as specified in arrival: " + RULES
+    reply_rule = (" Before submitting, verify that the response is one JSON object with exactly "
+                  "the keys packet, covered, missing, tools and summary. Use the packet digest "
+                  "from reply. Use JSON arrays for section names and tools and a nonempty JSON "
+                  "string for the review summary. Omit Markdown fences and surrounding prose.")
+    if reinforce_reply:
+        body["rules"] += reply_rule
     remaining = limit - 3072 - (len(DELIVERY) + 96 if scoped else 0)
+    if reinforce_reply:
+        remaining -= len(reply_rule)
     truncated = []
     for key, value in parts.items():
+        if key == "excerpts" and not explicit:
+            selected = []
+            for excerpt in value:
+                if len(safe_json([*selected, excerpt]).encode()) <= remaining:
+                    selected.append(excerpt)
+            if (required_sources - {entry["path"] for entry in selected}
+                    or not selected and ("excerpts" in extra or "context" in extra and
+                                         ("diff" not in parts or "diff" in gaps))):
+                gaps.append("context")
+            if not selected:
+                continue
+            value = selected
         clean = _clean(value)
         if clean != value or REDACTED in safe_json(clean):
             gaps.append(key)
@@ -351,6 +404,7 @@ def prepare(registry, row, step, details, info, requirements, prior, *, ranges=N
                 clean = None
         body["sections"][key] = clean
         remaining = max(0, remaining - len(safe_json(clean).encode()))
+    sections = sorted(body["sections"])
     body["gaps"] = sorted(set(gaps))
     redacted_only = sorted(set(redacted) - set(truncated))
     unacknowledged = sorted(set(body["gaps"]) - (set(redacted_only) if allow_redacted_gaps else set()))
@@ -370,8 +424,12 @@ def prepare(registry, row, step, details, info, requirements, prior, *, ranges=N
         packet["redaction_gaps"] = redacted_only
     if allow_redacted_gaps:
         packet["acknowledged_gaps"] = redacted_only
+    if reinforce_reply:
+        packet["reinforced_reply"] = True
     details["review_packet_v1"] = info["review_packet_v1"] = packet
-    if scoped:
+    if transport:
+        packet["transport_v2"] = transport
+    elif scoped:
         info["review_packet_v1"]["delivery_v1"] = "t3_thread_read"
     info["launch_digest"] = layers_digest(launch)
 
@@ -391,30 +449,6 @@ def delivery(db, job, identities, item):
             or type(item["position"]) is not int or item["position"] < 1):
         raise ValueError("invalid T3 review delivery")
     return dict(agent=job["id"], parent=parents[0][0], identities=identities, item=item)
-
-
-def _sha(text):
-    return hashlib.sha256(text.encode()).hexdigest()
-
-
-def _exact(actual, expected):
-    # Python considers False, 0 and 0.0 equal. Native offsets and counts must be integers.
-    return json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True)
-
-
-def _pages(task, thread, run, item):
-    # T3 text offsets are JS string indices. Hash slices in UTF-16LE so even a
-    # surrogate pair straddling a page boundary has a deterministic digest.
-    data = task.encode("utf-16-le")
-    for offset in range(0, len(data) // 2, PAGE_SIZE):
-        end = offset + PAGE_SIZE
-        request = dict(threadId=thread, itemId=item["itemId"], maxCharsPerItem=PAGE_SIZE)
-        if offset:
-            request["textOffset"] = offset
-        page = dict(threadId=thread, runId=run, type="user_message", **item,
-                    sha256le=hashlib.sha256(data[2*offset:2*end]).hexdigest(),
-                    nextTextOffset=end if 2*end < len(data) else None)
-        yield dict(toolName="t3-code.t3_thread_read", input=request, page=page)
 
 
 def _activity(proof, job, binding, task, summary, metrics):
@@ -489,16 +523,18 @@ def transport(db, job, details, host, reported, *, native):
                      details["summary"], reported)
 
 
-def assess(packet, summary, *, legacy=False, reads=0):
+def assess(packet, summary, *, legacy=False, reads=0, distinguish_invalid=False):
     """Project only bounded section identifiers. No text can grant extra access."""
     required = packet["required"]
     missing = set(packet["gaps"])
     acknowledged = set(packet.get("acknowledged_gaps", ()))
-    invalid = dict(complete=False, missing=required)
-    if (legacy or not isinstance(summary, str) or not summary.strip()
-            or len(summary.encode()) > 16384 or REDACTED in summary):
+    invalid = (dict(complete=False, missing=[], violation="invalid reply") if distinguish_invalid
+               else dict(complete=False, missing=required))
+    if legacy or not isinstance(summary, str) or not summary.strip() or REDACTED in summary:
         return invalid
     try:
+        if len(summary.encode()) > 16384:
+            return invalid
         reply = receipts.parse(summary)
         if (not isinstance(reply, dict) or set(reply) != {"packet", "covered", "missing", "tools", "summary"}
                 or reply["packet"] != packet["digest"] or reply["tools"] != (["t3_thread_read"] if reads else [])

@@ -1,4 +1,5 @@
 """Run caller-validated checks and return review evidence for external storage."""
+from contextlib import nullcontext
 from fnmatch import fnmatchcase
 import hashlib
 import json
@@ -13,7 +14,7 @@ import signal
 import subprocess
 import time
 
-from . import policy
+from . import boundary, policy
 from .privacy import REDACTED, redact, redact_output, sensitive_name, unique_fields
 from .workspace import GIT_TIMEOUT, git_environment
 
@@ -26,6 +27,21 @@ def _hints(text):
     lines = [line.strip()[:160] for line in text.splitlines() if line.strip()]
     matches = dict.fromkeys(line for line in lines if _FAILURE.search(line))
     return list(matches)[:5] or lines[-3:]
+
+
+def _mixed_hints(result):
+    """Never splice text from separate pipes, even after redaction."""
+    hints = ["Mixed stdout and stderr withheld to protect sensitive values."]
+    inventory = result.get("inventory", {})
+    if inventory.get("valid") and inventory.get("failed"):
+        hints.append("Check the test inventory for failed cases.")
+    elif result.get("format", {}).get("clean") is False:
+        hints.append("The formatting check reported differences.")
+    elif result["exit_code"] in (126, 127):
+        hints.append("Check the executable path and permissions.")
+    else:
+        hints.append("Inspect the failing check in a private terminal.")
+    return hints
 
 
 def _git(root, *args, exits=(0,)):
@@ -179,8 +195,8 @@ class Inventory:
     def __init__(self, runners):
         self.runner = runners[0]
         self.expected = len(runners)
-        self.pending = b""
-        self.discard = False
+        self.pending = {}
+        self.discard = set()
         self.invalid = len(set(runners)) != 1
         self.truncated = self.cached = False
         self.count = None
@@ -192,13 +208,13 @@ class Inventory:
         self.failure_trace = False
         self.description_for = None
 
-    def feed(self, chunk):
-        lines = (self.pending + chunk).split(b"\n")
-        self.pending = lines.pop()
+    def feed(self, chunk, stream=None):
+        lines = (self.pending.get(stream, b"") + chunk).split(b"\n")
+        self.pending[stream] = pending = lines.pop()
         for raw in lines:
-            if self.discard or len(raw) > _MAX_LINE:
+            if stream in self.discard or len(raw) > _MAX_LINE:
                 self.truncated = True
-                self.discard = False
+                self.discard.discard(stream)
                 continue
             line = re.sub(rb"\x1b\[[0-9;]*m", b"", raw).decode(errors="replace").strip()
             if not line:
@@ -210,9 +226,10 @@ class Inventory:
                     self._go(json.loads(line, object_pairs_hook=unique_fields))
             except (ValueError, TypeError, AttributeError, RecursionError, UnicodeError):
                 self.invalid = True
-        if len(self.pending) > _MAX_LINE:
-            self.truncated = self.discard = True
-            self.pending = b""
+        if len(pending) > _MAX_LINE:
+            self.truncated = True
+            self.discard.add(stream)
+            self.pending[stream] = b""
 
     def _case(self, package, name, nested, state):
         key = (package, name, nested)
@@ -322,7 +339,8 @@ class Inventory:
             self.invalid = True
 
     def finish(self):
-        self.feed(b"\n")
+        for stream in tuple(self.pending):
+            self.feed(b"\n", stream)
         python = self.runner == "unittest"
         if python:
             if (self.description_for is not None or self.count is not None or self.summaries != self.expected
@@ -389,30 +407,56 @@ def consistent(evidence, runner):
             and counts["skip"] <= evidence["skipped"])
 
 
-def _capture(proc, timeout, inventory):
-    """Drain both streams into a bounded tail without buffering the whole log."""
+class _Stream:
+    def __init__(self):
+        self.tail = bytearray()
+        self.pending = b""
+        self.inside = self.key = False
+        self.total = 0
+
+    def feed(self, chunk):
+        self.total += len(chunk)
+        data = self.pending + chunk
+        self.key |= b"-----BEGIN" in data or b"PRIVATE KEY-----" in data
+        clean, self.pending, self.inside = _filter_keys(data, self.inside, final=not chunk)
+        self.tail.extend(clean)
+        del self.tail[:-_OUTPUT_BYTES - 1]
+        return clean
+
+    def output(self):
+        # Drop the whole cut line, which may have started with a sensitive value.
+        tail = self.tail if len(self.tail) <= _OUTPUT_BYTES else self.tail.partition(b"\n")[2]
+        return redact_output(tail.decode(errors="replace"))[-_OUTPUT_BYTES:]
+
+
+def _capture(proc, timeout, inventory, *, private_stdout=None):
+    """Drain both streams with separate framing and a shared process deadline."""
     deadline = time.monotonic() + timeout
-    tail = bytearray()
-    total = 0
-    pending = b""
-    inside = False
+    streams = {name: _Stream() for name in ("stdout", "stderr")}
     reason = ""
     try:
         with selectors.DefaultSelector() as selector:
-            selector.register(proc.stdout, selectors.EVENT_READ)
-            while True:
+            for name, stream in streams.items():
+                selector.register(getattr(proc, name), selectors.EVENT_READ, (name, stream))
+            while selector.get_map():
                 remaining = deadline - time.monotonic()
-                if remaining <= 0 or not selector.select(remaining):
+                ready = selector.select(remaining) if remaining > 0 else []
+                if not ready:
                     raise subprocess.TimeoutExpired(proc.args, timeout)
-                chunk = os.read(proc.stdout.fileno(), 65536)
-                total += len(chunk)
-                clean, pending, inside = _filter_keys(pending + chunk, inside, final=not chunk)
-                if inventory:
-                    inventory.feed(clean)
-                tail.extend(clean)
-                del tail[:-_OUTPUT_BYTES - 1]
-                if not chunk:
-                    break
+                for key, _ in ready:
+                    name, stream = key.data
+                    chunk = os.read(key.fd, 65536)
+                    if private_stdout is not None:
+                        # A boundary response is data, never a diagnostic log.
+                        stream.total += len(chunk)
+                        if name == "stdout":
+                            private_stdout.extend(chunk[:_OUTPUT_BYTES - len(private_stdout)])
+                    else:
+                        clean = stream.feed(chunk)
+                        if inventory:
+                            inventory.feed(clean, name)
+                    if not chunk:
+                        selector.unregister(key.fileobj)
             if _group_survives(proc, deadline):
                 reason = "check left a background process running"
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -426,27 +470,113 @@ def _capture(proc, timeout, inventory):
             except ProcessLookupError:
                 pass
             proc.wait()
-    if pending:
-        tail.extend(_filter_keys(pending, inside, final=True)[0])
-    if len(tail) > _OUTPUT_BYTES:
-        # Discard the whole cut line. Its assignment/header may already be gone.
-        tail = tail[-_OUTPUT_BYTES - 1:].partition(b"\n")[2]
-    output = redact_output(tail.decode(errors="replace"))
-    return output[-_OUTPUT_BYTES:], total > _OUTPUT_BYTES, code, reason
+    for stream in streams.values():
+        if stream.pending:
+            stream.feed(b"")
+    presence = {name: bool(stream.total) for name, stream in streams.items()}
+    # A PEM body may have been emitted on a different descriptor from its fence.
+    mixed = all(presence.values())
+    mixed_private = mixed and any(s.key for s in streams.values())
+    if mixed_private and inventory:
+        inventory.cases.clear()
+        inventory.pending.clear()
+        inventory.invalid = inventory.truncated = True
+    # Separate pipes lose write ordering. A credential can span arbitrarily
+    # many alternating writes, so retain only structured facts for mixed logs.
+    stdout = "" if mixed_private else streams["stdout"].output()
+    output = "" if mixed else stdout or streams["stderr"].output()
+    truncated = sum(stream.total for stream in streams.values()) > _OUTPUT_BYTES
+    encoded = output.encode()
+    if len(encoded) > _OUTPUT_BYTES:
+        output = encoded[-_OUTPUT_BYTES - 1:].partition(b"\n")[2].decode()
+    return output, truncated, code, reason, presence, stdout
 
 
-def _intact(root, step, expected):
+def _intact(root, step, expected, *, oracle=None):
     from .config import protected_digest
     try:
-        return expected is not None and protected_digest(root, step) == expected
+        return expected is not None and protected_digest(root, step, oracle=oracle) == expected
     except (OSError, ValueError):
         return False
 
 
+_GO_COVERAGE = re.compile(
+    r"ok *\t([^\s]+)\t\d+\.\d+s\tcoverage: (\d{1,3})(?:\.(\d{1,2}))?% of statements")
+
+
+def _metrics(command, code, stdout, truncated):
+    if code is None:
+        return {}
+    if isinstance(command, str):
+        parts = list(policy._command_parts(policy._strip_comments(command.replace("\\\n", ""))))
+        if len(parts) != 1 or parts[0][1]:
+            return {}
+        command = parts[0][0]
+    args, _ = policy._unwrap_wrappers(command)
+    if not args or set(args[1:]) & {"-h", "--help", "-V", "--version"}:
+        return {}
+    name, *rest = args
+    name = os.path.basename(name)
+    flags = rest[:rest.index("--")] if "--" in rest else rest
+    formatter = None
+    if name == "git" and rest[:1] == ["diff"] and "--check" in flags[1:] and code in (0, 2):
+        formatter = "git-diff-check"
+    elif code in (0, 1) and "--check" in flags and (name == "black" or name == "ruff" and rest[:1] == ["format"]):
+        formatter = name
+    if formatter:
+        return dict(format=dict(tool=formatter, clean=code == 0))
+
+    if (name != "go" or rest[:1] != ["test"] or "-cover" not in flags[1:] or code != 0 or truncated
+            or any(arg.startswith(("-v", "-test.v", "-args", "-json")) for arg in rest[1:])):
+        return {}
+    observed = {}
+    for line in stdout.splitlines():
+        if match := _GO_COVERAGE.fullmatch(line):
+            package, whole, fraction = match.groups()
+            rate = int(whole) * 100 + int((fraction or "").ljust(2, "0"))
+            if package in observed or rate > 10000:
+                return {}
+            observed[package] = rate
+    return (dict(coverage=dict(tool="go-test-cover", reports=len(observed),
+                               min_basis_points=min(observed.values()), max_basis_points=max(observed.values())))
+            if observed else {})
+
+
+def review_facts(step):
+    """Closed schema for check observations exposed to reviewers."""
+    code = step["exit_code"]
+    streams = step.get("streams", dict(stdout=None, stderr=None))
+    if (code is not None and (type(code) is not int or not -255 <= code <= 255)
+            or not isinstance(streams, dict) or set(streams) != {"stdout", "stderr"}
+            or (any(type(v) is not bool for v in streams.values())
+                and streams != dict(stdout=None, stderr=None))):
+        raise ValueError("invalid review check observations")
+    result = dict(exit_code=code, streams=streams)
+    if "format" in step:
+        value = step["format"]
+        exits = {"git-diff-check": (0, 2), "black": (0, 1), "ruff": (0, 1)}
+        if (not isinstance(value, dict) or set(value) != {"tool", "clean"}
+                or not isinstance(value["tool"], str) or code not in exits.get(value["tool"], ())
+                or value["clean"] is not (code == 0)):
+            raise ValueError("invalid review formatter evidence")
+        result["format"] = value
+    if "coverage" in step:
+        value = step["coverage"]
+        keys = ("reports", "min_basis_points", "max_basis_points")
+        if (not isinstance(value, dict) or set(value) != {"tool", *keys} or value["tool"] != "go-test-cover"
+                or any(type(value[key]) is not int for key in keys) or code != 0 or streams["stdout"] is not True
+                or not 1 <= value["reports"] <= 1024
+                or not 0 <= value["min_basis_points"] <= value["max_basis_points"] <= 10000):
+            raise ValueError("invalid review coverage evidence")
+        result["coverage"] = value
+    return result
+
+
 def _step(root, step, timeout, *, expected=None):
     result = dict(name=step["name"], status="fail", exit_code=None, duration_s=0.0,
-                  output="", truncated=False, failed_hints=[])
-    if "protected_inputs" in step and not _intact(root, step, expected):
+                  output="", truncated=False, failed_hints=[], streams=dict(stdout=False, stderr=False))
+    oracle = {} if "boundary" in step else None
+    if ("protected_inputs" in step or oracle is not None) and not _intact(root, step, expected, oracle=oracle):
         result.update(reason="missing or changed protected verification inputs")
         return result
     required = step.get("requires")
@@ -454,15 +584,31 @@ def _step(root, step, timeout, *, expected=None):
         result.update(reason=f"{required} not installed", status="skipped" if step.get("optional") and "inventory" not in step else "fail")
         return result
     started = time.monotonic()
-    command = step["cmd"]
+    command = spec = step["cmd"]
     runners = list(_runners(command))
     inventory = Inventory(runners) if runners else None
     if isinstance(command, str):
         command = ["bash", "-o", "pipefail", "-c", command]
     try:
-        with subprocess.Popen(command, cwd=root, env=git_environment(), start_new_session=True,
-                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
-            output, truncated, code, reason = _capture(proc, timeout, inventory)
+        response = bytearray() if oracle is not None else None
+        with (
+            (boundary.stdin() if oracle is not None else nullcontext(subprocess.DEVNULL)) as stdin,
+            subprocess.Popen(command, cwd=root, env=git_environment(), start_new_session=True,
+                             stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc,
+        ):
+            output, truncated, code, reason, streams, stdout = _capture(
+                proc, timeout, inventory, private_stdout=response)
+        if response is not None and code == 0 and not reason:
+            if truncated or streams["stderr"]:
+                reason = "unexpected or truncated boundary output"
+            else:
+                try:
+                    result["boundary"] = boundary.compare(response, oracle)
+                except ValueError as error:
+                    reason = str(error)
+                else:
+                    if result["boundary"]["mismatches"]:
+                        reason = "boundary result mismatch"
         if inventory:
             evidence = result["inventory"] = inventory.finish()
             if not consistent(evidence, inventory.runner) or evidence["failed"]:
@@ -475,12 +621,14 @@ def _step(root, step, timeout, *, expected=None):
                 result["protected_digest"] = expected
             else:
                 reason = "protected verification inputs changed during check"
-        result.update(exit_code=code, output=output, truncated=truncated)
+        result.update(exit_code=code, output=output, truncated=truncated, streams=streams)
+        result.update(_metrics(spec, code, stdout, truncated))
         if code == 0 and not reason:
             result["status"] = "pass"
         else:
             result.update(reason=reason or (f"timeout after {timeout}s" if code is None else f"exit {code}"),
-                          failed_hints=_hints(output))
+                          failed_hints=(_mixed_hints(result) if response is None and all(streams.values())
+                                        else _hints(output)))
     except OSError as exc:
         result.update(reason=f"could not run check: {exc}")
     result["duration_s"] = round(time.monotonic() - started, 3)
@@ -508,7 +656,8 @@ def run_checks(root: Path, config: dict, *, only=None, local=False) -> dict:
     for step, timeout in zip(steps, timeouts):
         if blocked:
             results.append(dict(name=step["name"], status="not_run", reason="earlier blocking failure",
-                                duration_s=0.0, exit_code=None, output="", truncated=False, failed_hints=[]))
+                                duration_s=0.0, exit_code=None, output="", truncated=False, failed_hints=[],
+                                streams=dict(stdout=False, stderr=False)))
             continue
         result = _step(root, step, timeout, expected=config.get("protected_digests", {}).get(step["name"]))
         results.append(result)
@@ -528,6 +677,7 @@ _IMPACTS = {
     "contract": {"implementation", "documentation", "quality"},
     "refactor": {"quality", "simplification"},
     "docs": {"documentation"},
+    "tests": {"testing"},
     "comment": {"quality"},
     "broad": set(LENSES),
     **{risk: set(LENSES) for risk in ("financial", "authorization", "migration", "critical", "uncertain", "disputed")},

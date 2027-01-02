@@ -4,7 +4,7 @@ from pathlib import Path
 import time
 from uuid import uuid4
 
-from . import acceptance, checks, dispatch, execution, lifecycle as life, reviews, routing, settings, usage, workspace
+from . import acceptance, boundary, checks, dispatch, execution, lifecycle as life, reviews, routing, settings, usage, workspace
 from .artifacts import read_artifact, read_task_artifact, write_artifact
 from .config import check_pins
 from .privacy import redact, safe_json
@@ -54,6 +54,55 @@ def _evidence(registry, task_id, artifact_id, kind):
     return read_task_artifact(registry, task_id, artifact_id, kind=kind, label=kind)
 
 
+def review_result(registry, task_id, check, before):
+    """Authenticate the latest review check observations against their terminal event."""
+    stored = registry.db.execute("""SELECT * FROM verifications WHERE task_id=?
+        ORDER BY rowid DESC LIMIT 1""", (task_id,)).fetchone()
+    if (not stored or stored["id"] != check["id"] or stored["artifact_id"] != check["artifact"]):
+        raise ValueError("stale review verification evidence")
+    if stored["status"] in ("running", "interrupted", "stale"):
+        return None
+    return _review_observation(registry, task_id, check, before, stored)
+
+
+def _review_observation(registry, task_id, check, before, stored, *, original_pass=False):
+    # A writer invalidates live credit without changing the original terminal event.
+    status = "pass" if original_pass else stored["status"]
+    details = json.loads(stored["details"])
+    saved = registry.db.execute("""SELECT details FROM events WHERE task_id=? AND run_id=?
+        AND kind='check_finished' AND json_extract(details,'$.verification_id')=?""",
+        (task_id, stored["run_id"], stored["id"])).fetchmany(2)
+    result = json.loads(_evidence(registry, task_id, check["artifact"], "check"))
+    if (len(saved) != 1 or json.loads(saved[0][0]) != details or details.get("status") != status
+            or not isinstance(result, dict) or result.get("verification_id") != check["id"]
+            or result.get("status") != status
+            or settings.layers_digest(result) != details.get("result_digest")
+            or check["digest"] != details.get("result_digest")):
+        raise ValueError("mismatched review verification evidence")
+    after = details.get("after") or {}
+    if any(after.get(key) != before[key] for key in ("head", "fingerprint", "config")):
+        return None
+    return result
+
+
+def require_original_check(registry, index, check):
+    """A later verification supersedes this pass but must never replace its evidence."""
+    task_id = index["task_id"]
+    stored = registry.db.execute("SELECT * FROM verifications WHERE task_id=? AND id=?",
+                                 (task_id, check["id"])).fetchone()
+    if (not stored or stored["name"] != "full" or stored["status"] not in ("pass", "stale")
+            or stored["exit_code"] != 0
+            or stored["artifact_id"] != check["artifact"]
+            or any(stored[k] != index[k] for k in ("run_id", "head", "fingerprint"))):
+        raise ValueError("missing original review verification")
+    result = _review_observation(registry, task_id, check, index, stored, original_pass=True)
+    details = json.loads(stored["details"])
+    after = details["after"]
+    if (not result or details["name"] != "full" or result.get("green") is not True
+            or any(after[k] != index[k] for k in ("task_id", "run_id", "workspace_id", "plan_id", "layers"))):
+        raise ValueError("invalid original review verification")
+
+
 def require_green(registry, proof, *, gate=False, position=None):
     key, report = _green_evidence(registry, proof, gate=gate)
     if gate:
@@ -96,6 +145,8 @@ def _green_evidence(registry, proof, *, gate):
             or details.get("result_digest") != settings.layers_digest(result)):
         raise ValueError("mismatched verification evidence")
     report = None
+    if not gate and any("boundary" in step for step in config["steps"]) and _verdict(result, "full", config) != "pass":
+        raise ValueError("incomplete or stale boundary evidence")
     if gate:
         report = acceptance.report(row["details"].get("acceptance", {}), config, result, current=True)
         if report != result.get("acceptance") or _verdict(result, "full", config) != "pass":
@@ -153,6 +204,8 @@ def _verdict(result, name, config):
             return "fail"
         if spec.get("optional") and actual["status"] == "skipped":
             continue
+        if "boundary" in spec and actual.get("boundary") != dict(suite=boundary.SUITE, mismatches=[]):
+            return "fail"
         inventory = actual.get("inventory")
         runners = list(checks._runners(spec["cmd"]))
         if bool(runners) != (inventory is not None):
@@ -166,13 +219,15 @@ def _verdict(result, name, config):
     return "pass"
 
 
-def verify(registry, task_id, owner, generation, *, only=None, local=False):
+def verify(registry, task_id, owner, generation, *, only=None, local=False, save_regressions=False):
     row = life.state(registry.db, task_id)
     grouped = row["details"]["proposal"].get("execution_v1")
     tree = [] if grouped else None
     before, config, _, layers = _capture(registry, task_id, lambda r: life.bound_proof(r, tree=tree))
     key = uuid4().hex
     name = "local" if local else "partial" if only is not None else "full"
+    if save_regressions and (name != "full" or not any("boundary" in s for s in config["steps"])):
+        raise ValueError("saving regressions requires full verification with a boundary step")
     event = dict(verification_id=key, name=name, config=before["config"], layers=layers)
     pins = check_pins(config)
     if pins:
@@ -213,6 +268,15 @@ def verify(registry, task_id, owner, generation, *, only=None, local=False):
         dispatch.require_idle(db, task_id)
         if before != after or layers != after_layers or layers != _current_layers(db, after_row):
             status = "stale"
+        elif save_regressions and status == "fail":
+            for actual in result["steps"]:
+                evidence = actual.get("boundary")
+                if evidence and evidence["mismatches"] and actual.get("protected_digest"):
+                    # Replay the entire ordered batch, including the history between repeated inputs.
+                    artifact = write_artifact(registry, task_id, f"regression-{key}.json",
+                                              boundary.cases(), kind="regression", db=db)
+                    evidence["regression"] = artifact["id"]
+                    break
         result["acceptance"] = acceptance.report(row["details"].get("acceptance", {}), config, result,
                                                   current=status != "stale")
         event.update(status=status, after=after)

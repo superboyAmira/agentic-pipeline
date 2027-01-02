@@ -57,6 +57,105 @@ class PacketFixture(PipelineFixture):
                            review_context=list(ranges) or [dict(path="lib/helper.go", first=2, last=2)])
 
 
+class RolePacketTests(PacketFixture):
+    def tracked(self, files):
+        for name, data in files.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(data)
+        self.git("add", *files)
+        self.git("commit", "-qm", "review context fixtures")
+
+    def transport(self, role, **options):
+        return self.invoke(dispatch.reserve, role=role, capabilities=capabilities(),
+                           review_transport="direct", **options)
+
+    def test_role_selection_exact_overrides_and_legacy_packets(self):
+        self.tracked({"tests/test_source.py": "from source import changed_behavior\n" + "# test context\n" * 40,
+                      "docs/source.md": "# source usage\nDetails for changed_behavior\n",
+                      "clients/caller.py": "from source import changed_behavior\nchanged_behavior()\n",
+                      "unrelated.py": "unrelated = True\n"})
+        self.start("def changed_behavior():\n    return 42\n", thread_id="parent", budgets={"max_parallel": 4})
+        testing = json.loads(self.transport("testing")["launch"]["task"])["sections"]
+        docs = json.loads(self.transport("documentation")["launch"]["task"])["sections"]
+        legacy = json.loads(self.reserve("quality")["launch"]["task"])["sections"]
+        explicit = json.loads(self.transport("simplification", review_context=[
+            dict(path="clients/caller.py", first=2, last=2)])["launch"]["task"])["sections"]
+        self.assertEqual(testing["excerpts"][0]["path"], "tests/test_source.py")
+        self.assertEqual(docs["excerpts"][0]["path"], "docs/source.md")
+        self.assertIn("clients/caller.py", [entry["path"] for entry in testing["excerpts"]])
+        self.assertNotIn("unrelated.py", json.dumps(testing))
+        self.assertNotIn("excerpts", legacy)
+        self.assertEqual(explicit["excerpts"], [dict(path="clients/caller.py", first=2, last=2,
+                                                      text="changed_behavior()\n")])
+
+    def test_optional_context_excludes_large_private_and_untracked_sources(self):
+        self.tracked({"clients/caller.py": "from source import changed_behavior\n",
+                      "docs/source.md": "source usage\n" + "x" * review_packet.MAX_SOURCE_BYTES,
+                      "tests/test_source.py": "from source import changed_behavior\n"
+                                              "password: |\n  NEVER_SEND_PRIVATE\n"})
+        self.run_task("review-only", thread_id="parent")
+        self.file.write_text("def changed_behavior():\n    return 42\n")
+        ignored = self.root / "untracked.py"
+        ignored.write_text("from source import changed_behavior # NEVER_SEND_UNTRACKED\n")
+        (self.root / ".git/info/exclude").write_text("untracked.py\n")
+        self.assertTrue(self.invoke(verification.verify)["green"])
+        self.begin("5")
+        self.invoke(verification.review_index)
+        job = self.transport("testing")
+        body = json.loads(job["launch"]["task"])
+        self.assertEqual(body["gaps"], [])
+        self.assertEqual([e["path"] for e in body["sections"]["excerpts"]], ["clients/caller.py"])
+        self.assertNotIn("NEVER_SEND", job["launch"]["task"])
+
+    def test_client_keys_are_excluded_from_automatic_and_explicit_context(self):
+        self.tracked({"client_key.txt": "source NEVER_SEND_FILE\n",
+                      "cli.py": 'client_key = "NEVER_SEND_VALUE"\n',
+                      "clients/caller.py": "from source import changed_behavior\n"})
+        self.start(thread_id="parent")
+        for name, role in (("client_key.txt", "documentation"), ("cli.py", "implementation")):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "review context"):
+                self.transport(role, review_context=[dict(path=name, first=1, last=1)])
+        packet = self.transport("quality")["launch"]["task"]
+        self.assertNotIn("NEVER_SEND", packet)
+        self.assertEqual([e["path"] for e in json.loads(packet)["sections"]["excerpts"]], ["clients/caller.py"])
+
+    def test_missing_named_plan_source_requires_partial_review(self):
+        self.run_task("full", plan=task(1, "source"), thread_id="parent")
+        self.file.unlink()
+        self.begin("0")
+        self.assertTrue(self.invoke(verification.verify)["green"])
+        self.end("0")
+        for step in ("1", "2"):
+            self.begin(step)
+            self.end(step)
+        self.begin("3")
+        job = self.transport("plan-review")
+        body = json.loads(job["launch"]["task"])
+        self.assertIn("context", body["reply"]["missing"])
+        reply = dict(body["reply"], summary="Reviewed the plan.", missing=[])
+        self.assertFalse(review_packet.assess(job["review_packet_v1"], json.dumps(reply))["complete"])
+
+    def test_check_facts_are_current_authenticated_and_free_of_logs(self):
+        self.configure("python3 -c 'import sys; print(\"RAW_STDOUT\"); print(\"RAW_STDERR\", file=sys.stderr)'")
+        self.git("add", ".llm")
+        self.git("commit", "-qm", "run observable check")
+        self.start(thread_id="parent")
+        job = self.transport("quality")
+        body = json.loads(job["launch"]["task"])
+        self.assertEqual(body["sections"]["checks"]["steps"], [dict(
+            name="test", status="pass", exit_code=0, streams=dict(stdout=True, stderr=True))])
+        self.assertNotIn("RAW_", job["launch"]["task"])
+        row = life.state(self.db, self.task)
+        before = dispatch.inputs(self.registry, row)
+        bound = before["review_context_v1"]["check"]
+        stale = review_packet._checks(self.registry, self.task, bound, before=dict(before, fingerprint="stale"))
+        self.assertEqual(stale, dict(status="unavailable"))
+        self.db.execute("UPDATE verifications SET details=json_set(details,'$.after.head','forged')")
+        with self.assertRaisesRegex(ValueError, "mismatched review verification evidence"):
+            review_packet._checks(self.registry, self.task, bound, before=before)
+
+
 class PacketTests(PacketFixture):
     def test_backoff_counts_all_consecutive_verified_ranges(self):
         self.dependency()
@@ -82,7 +181,7 @@ class PacketTests(PacketFixture):
         self.assertEqual(retry["attempt"], 3)
         self.assertEqual(self.submit(retry, missing=["context"])["status"], "partial")
         self.discard(retry)
-        with self.assertRaisesRegex(ValueError, "repeated blocker"):
+        with self.assertRaisesRegex(ValueError, "retry budget exhausted for missing_evidence"):
             self.expanded(first, retry_reason=reason)
 
     def test_repeated_partial_review_requires_new_verified_excerpts_and_reason(self):
@@ -1268,3 +1367,313 @@ class ReviewTests(PacketFixture):
         self.start("".join(f"line {n}\n" for n in range(6200)))
         with self.assertRaisesRegex(ValueError, "no redacted review gaps"):
             self.invoke(dispatch.reserve, role="testing", capabilities=capabilities(), allow_redacted_gaps=True)
+
+
+class AdaptiveReviewTests(PacketFixture):
+    def initial(self, roles=dispatch.REVIEW["5"], *, risk="ordinary", opaque=False, docs_only=False):
+        self.file.unlink()  # Remove the fixture's unrelated extensionless file.
+        self.docs = self.root / "docs/notes.md"
+        self.tests = self.root / "tests/test_double.py"
+        self.code = self.root / "_helper.py"
+        self.opaque = self.root / "src/foo.go"
+        self.docs.parent.mkdir()
+        self.tests.parent.mkdir()
+        if opaque:
+            self.opaque.parent.mkdir()
+            self.opaque.write_text("package foo\nfunc value() int { return 0 }\n")
+        self.docs.write_text("# Usage\nOld notes.\n")
+        self.tests.write_text("from _helper import _double\ndef test_value():\n    assert _double(1) == 2\n")
+        self.code.write_text("def _double(value):\n    return value + value\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "baseline")
+        self.new("--mode", "review-only", "--review-policy", "adaptive")
+        if opaque:
+            self.opaque.write_text("package foo\nfunc value() int { return 1 }\n")
+        elif not docs_only:
+            self.code.write_text("def _double(value):\n    return value * 2\n")
+            self.tests.write_text("from _helper import _double\ndef test_value():\n    assert _double(2) == 4\n")
+        self.docs.write_text("# Usage\nDouble the value.\n")
+        self.assertTrue(self.invoke(verification.verify)["green"])
+        self.begin("5")
+        self.prior = self.index("docs") if docs_only else self.index("logic", "docs", "tests")
+        self.assertEqual(self.prior["risk"], risk)
+        for role in roles:
+            self.assertEqual(self.report(self.reserve(role))["status"], "completed")
+
+    def index(self, *impacts):
+        self.assertTrue(self.invoke(verification.verify)["green"])
+        return self.invoke(verification.review_index, impacts=list(impacts))
+
+    def carry(self, role):
+        return cli.execute(cli.parser().parse_args(["--home", str(self.product), "carry", *self.flags,
+                                                   "--role", role, "--reason", "Verified unchanged scope"]))
+
+    def matrix(self, *fresh):
+        expected = set(dispatch.REVIEW["5"]) - set(fresh)
+        advice = guidance.next_action(self.registry, self.task)["coverage"]
+        self.assertEqual(set(advice["eligible_carries"]), expected)
+        self.assertEqual(set(advice["fresh_required"]), set(fresh))
+        for role in fresh:
+            with self.assertRaises(ValueError):
+                self.carry(role)
+        for role in expected:
+            self.assertEqual(self.carry(role)["role"], role)
+        with self.assertRaisesRegex(ValueError, "missing fresh"):
+            self.end("5")
+        for role in fresh:
+            self.report(self.reserve(role))
+        self.assertEqual(self.end("5")["next_step"], "6")
+
+    def test_docs_only_and_no_transfer_to_later_stages(self):
+        self.initial()
+        self.docs.write_text("# Usage\nDouble an integer.\n")
+        self.index("docs")
+        state = cli.execute(cli.parser().parse_args(["--home", str(self.product), "review-next", self.task]))
+        self.assertEqual(state["fresh_required"], ["documentation"])
+        self.matrix("documentation")
+        self.begin("6")
+        self.index("docs")
+        with self.assertRaisesRegex(ValueError, "policy"):
+            self.carry("testing")
+        with self.assertRaisesRegex(ValueError, "smells"):
+            self.end("6")
+
+    def test_tests_only(self):
+        self.initial(docs_only=True)
+        self.tests.write_text("from _helper import _double\ndef test_more():\n    assert _double(3) == 6\n")
+        self.index("tests")
+        self.matrix("testing")
+
+    def repair_docs(self, severity):
+        reviewer = self.db.execute("SELECT id FROM agents WHERE role='documentation'").fetchone()[0]
+        finding = self.invoke(workflow.finding, severity=severity, agent_id=reviewer,
+                              summary="Missing integer constraint", path="docs/notes.md")["finding_id"]
+        self.invoke(workflow.verdict, finding_id=finding, verdict="confirmed", reason="Confirmed in examples")
+        fixer = self.reserve("fixer", files=["docs/notes.md"])
+        self.docs.write_text("# Usage\nDouble an integer.\n")
+        self.assertEqual(self.finish_writer(fixer, changedFiles=["docs/notes.md"])["status"], "completed")
+        self.assertEqual(self.db.execute("SELECT status FROM verifications ORDER BY rowid DESC LIMIT 1")
+                         .fetchone()[0], "stale")
+        with self.assertRaisesRegex(ValueError, "fresh full"):
+            self.invoke(verification.review_index, impacts=["docs"])
+        self.assertTrue(self.invoke(verification.verify)["green"])
+        return finding
+
+    def test_verified_fixer_allows_carry_only_after_resolution(self):
+        self.initial()
+        finding = self.repair_docs("major")
+        self.invoke(verification.review_index, impacts=["docs"])
+        with self.assertRaisesRegex(ValueError, "reassessment"):
+            self.carry("testing")
+        self.invoke(workflow.verdict, finding_id=finding, verdict="fixed", reason="Verified the correction")
+        self.matrix("documentation")
+
+    def test_fixed_critical_finding_still_requires_every_role(self):
+        self.initial(("documentation", "testing"))
+        finding = self.repair_docs("critical")
+        self.invoke(workflow.verdict, finding_id=finding, verdict="fixed", reason="Verified the correction")
+        self.invoke(verification.review_index, impacts=["docs"])
+        with self.assertRaises(ValueError):
+            self.carry("testing")
+
+    def test_fixed_finding_must_match_current_verification(self):
+        self.initial(("documentation", "testing"))
+        finding = self.repair_docs("minor")
+        self.invoke(workflow.verdict, finding_id=finding, verdict="fixed", reason="Verified the correction")
+        self.invoke(verification.review_index, impacts=["docs"])
+        self.assertEqual(self.carry("testing")["role"], "testing")
+        self.assertTrue(self.invoke(verification.verify)["green"])
+        with self.assertRaisesRegex(ValueError, "reassessment"):
+            self.carry("testing")
+
+    def test_unchanged_public_reexport_is_critical(self):
+        (self.root / "service.py").write_text("from _helper import _double as double\n")
+        self.initial(("documentation",), risk="critical")
+        self.code.write_text("def _double(value):\n    return 2 * value\n")
+        self.assertEqual(self.index("refactor")["risk"], "critical")
+        with self.assertRaises(ValueError):
+            self.carry("documentation")
+
+    def test_unchanged_test_named_module_cannot_export_helper(self):
+        (self.root / "test_bridge.py").write_text("from _helper import _double as double\n")
+        self.initial((), risk="critical")
+
+    def wrapper(self, name):
+        (self.root / name).write_text("#!/bin/sh\npython3 -c 'from _helper import _double; print(_double(2))'\n")
+        self.initial(("documentation",), risk="critical")
+        self.code.write_text("def _double(value):\n    return 3 * value\n")
+        self.assertEqual(self.index("logic")["risk"], "critical")
+        with self.assertRaises(ValueError):
+            self.carry("documentation")
+
+    def test_unchanged_shell_wrapper_is_critical(self):
+        self.wrapper("double.sh")
+
+    def test_unchanged_extensionless_wrapper_is_critical(self):
+        self.wrapper("double")
+
+    def assert_caller_blocks_carry(self, filename, caller, changed):
+        health = self.root / "test_health.py"
+        health.write_text("def test_health():\n    assert 1 == 1\n")
+        (self.root / filename).write_text(caller)
+        self.initial(("documentation",), docs_only=True, risk="critical")
+        health.write_text(changed)
+        self.assertEqual(self.index("tests")["risk"], "critical")
+        with self.assertRaises(ValueError):
+            self.carry("documentation")
+
+    def test_unchanged_cli_calls_renamed_test(self):
+        self.assert_caller_blocks_carry(
+            "health", "#!/bin/sh\npython3 -c 'import test_health; test_health.test_health()'\n",
+            "def test_renamed():\n    assert 1 == 1\n")
+
+    def test_unchanged_python_caller_uses_changed_assertion(self):
+        self.assert_caller_blocks_carry(
+            "health.py", "import test_health\ndef health():\n    test_health.test_health()\n",
+            "def test_health():\n    assert 1 == 2\n")
+
+    def assert_unproven_rounds(self, path, versions, impact):
+        self.file.unlink()
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(versions[0])
+        self.git("add", ".")
+        self.git("commit", "-qm", "baseline")
+        self.new("--mode", "review-only", "--review-policy", "adaptive")
+        path.write_text(versions[1])
+        self.assertTrue(self.invoke(verification.verify)["green"])
+        self.begin("5")
+        first = self.invoke(verification.review_index, impacts=[impact])
+        for role in dispatch.REVIEW["5"]:
+            self.assertEqual(self.report(self.reserve(role))["status"], "completed")
+        path.write_text(versions[2])
+        second = self.index(impact)
+        self.assertEqual((first["risk"], second["risk"]), ("critical", "critical"))
+        self.assertFalse(guidance.next_action(self.registry, self.task)["coverage"]["eligible_carries"])
+        with self.assertRaises(ValueError):
+            self.carry("quality")
+
+    def test_unchanged_cli_reads_changed_markdown(self):
+        (self.root / "cli.py").write_text('from pathlib import Path\nprint(Path("docs/banner.md").read_text())\n')
+        self.assert_unproven_rounds(self.root / "docs/banner.md", ("Alpha\n", "Beta\n", "Gamma\n"), "docs")
+
+    def test_unchanged_exec_import_cannot_authorize_arbitrary_test_code(self):
+        versions = [f'from builtins import exec\ndef test_value():\n    assert exec("{body}") is None\n'
+                    for body in ("x = 0", "x = 1", "print(42)")]
+        self.assert_unproven_rounds(self.root / "test_value.py", versions, "tests")
+
+    def test_import_must_resolve_to_the_verified_helper_symbol(self):
+        (self.root / "test_other.py").write_text(
+            "from _helper import _other\ndef test_other():\n    assert _other(1) == 1\n")
+        self.initial((), risk="critical")
+
+    def test_helper_call_requires_matching_arity(self):
+        self.initial(("quality",))
+        self.tests.write_text("from _helper import _double\ndef test_value():\n    assert _double(1, 2) == 2\n")
+        self.assertEqual(self.index("tests")["risk"], "critical")
+
+    def test_prose_can_change_alongside_verified_stable_sources(self):
+        self.initial(("quality",), opaque=True)
+        self.docs.write_text("Updated notes.\n")
+        self.assertEqual(self.index("docs")["risk"], "ordinary")
+        self.assertEqual(self.carry("quality")["role"], "quality")
+
+    def test_mixed_testing_and_docs_even_with_understated_label(self):
+        self.initial()
+        self.tests.write_text("from _helper import _double\ndef test_more():\n    assert _double(3) == 6\n")
+        self.docs.write_text("Notes on doubling.\n")
+        self.index("docs")
+        self.matrix("testing", "documentation")
+
+    def test_internal_refactor(self):
+        self.initial()
+        self.code.write_text("def _double(value):\n    total = value * 2\n    return total\n")
+        self.index("refactor")
+        self.matrix("quality", "implementation")
+
+    def test_logic_despite_refactor_claim(self):
+        self.initial()
+        self.code.write_text("def _double(value):\n    return 2 * value\n")
+        self.index("refactor")
+        self.matrix("testing", "quality", "implementation")
+
+    def test_changed_dependency_and_critical_scope_stick(self):
+        self.initial(("quality",), opaque=True)
+        self.opaque.write_text("package foo\nfunc value() int { return 3 }\n")
+        self.assertEqual(self.index("docs")["risk"], "critical")
+        self.docs.write_text("Clarified.\n")
+        self.assertEqual(self.index("docs")["risk"], "critical")
+        self.assertFalse(guidance.next_action(self.registry, self.task)["coverage"]["eligible_carries"])
+        with self.assertRaises(ValueError):
+            self.carry("quality")
+
+    def test_new_public_contract_is_critical(self):
+        self.initial(("simplification",))
+        self.code.write_text("def double(value):\n    return 2 * value\n")
+        self.assertEqual(self.index("refactor")["risk"], "critical")
+        with self.assertRaises(ValueError):
+            self.carry("simplification")
+
+    def test_unsupported_docs_features_do_not_count_as_prose(self):
+        self.initial(("testing",))
+        self.docs.write_text(".. include:: instructions.rst\n")
+        self.assertEqual(self.index("docs")["risk"], "critical")
+        with self.assertRaises(ValueError):
+            self.carry("testing")
+
+    def test_missing_receipts_no_second_hop_and_stale_check(self):
+        self.initial(("testing",))
+        self.docs.write_text("Updated.\n")
+        self.index("docs")
+        with self.assertRaises(ValueError):
+            self.carry("quality")
+        self.carry("testing")
+        self.assertEqual(self.coverage(), ["testing"])
+        self.invoke(verification.verify)
+        self.assertEqual(self.coverage(), [])
+        self.docs.write_text("Corrected.\n")
+        self.index("docs")
+        with self.assertRaises(ValueError):
+            self.carry("testing")
+
+    def test_consumption_rechecks_original_check_and_agent_scope(self):
+        self.initial(("testing",))
+        self.docs.write_text("Clarified.\n")
+        self.index("docs")
+        self.carry("testing")
+        for role in dispatch.REVIEW["5"]:
+            if role != "testing":
+                self.report(self.reserve(role))
+        self.db.execute("UPDATE agents SET details=json_set(details,'$.scope',json('[1]')) WHERE role='testing'")
+        with self.assertRaisesRegex(ValueError, "missing fresh.*testing"):
+            self.end("5")
+        self.db.execute("UPDATE agents SET details=json_set(details,'$.scope',json('[]')) WHERE role='testing'")
+        self.assertIn("testing", self.coverage())
+        self.db.execute("UPDATE verifications SET details='{}' WHERE fingerprint=?", (self.prior["fingerprint"],))
+        with self.assertRaisesRegex(ValueError, "missing fresh.*testing"):
+            self.end("5")
+
+    def test_eval_and_benchmark_protected(self):
+        for options in (("--mode", "eval"), ("--benchmark",)):
+            with self.assertRaisesRegex(ValueError, "adaptive"):
+                self.new(*options, "--review-policy", "adaptive")
+
+    def test_excerpt_dependency_invalidates_only_its_reviewer(self):
+        path = self.root / "README.md"
+        path.write_text("Overview.\n")
+        self.git("add", path.name)
+        self.git("commit", "-qm", "overview")
+        self.initial(("simplification",))
+        self.submit(self.expanded(dict(path=path.name, first=1, last=1), role="implementation"))
+        path.write_text("Expanded overview.\n")
+        self.index("docs")
+        with self.assertRaisesRegex(ValueError, "excerpt"):
+            self.carry("implementation")
+        self.carry("simplification")
+        self.assertEqual(self.coverage(), ["simplification"])
+
+    def test_changed_test_import_is_critical(self):
+        self.initial(("quality",))
+        self.tests.write_text("from other import _double\ndef test_more():\n    assert _double(3) == 6\n")
+        self.assertEqual(self.index("tests")["risk"], "critical")
+        with self.assertRaises(ValueError):
+            self.carry("quality")

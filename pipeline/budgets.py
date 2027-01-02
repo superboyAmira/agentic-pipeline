@@ -2,11 +2,15 @@
 import json
 import time
 
-from . import batch, lifecycle as life, reviews, t3, usage
+from . import batch, lifecycle as life, review_packet, reviews, routing, t3, usage
 from .registry import active_slots
 
 _DIMENSIONS = dict(total="max_tokens", input="max_input_tokens", output="max_output_tokens",
                    uncached_input="max_uncached_input_tokens")
+_REVIEW_RETRIES = dict(delivery=3, invalid_reply=2, missing_evidence=2)
+_REVIEW_STRATEGIES = dict(delivery="change review transport or use an authorized fallback",
+                          invalid_reply="use reinforced reply instructions",
+                          missing_evidence="supply new verified excerpts or resolve packet gaps")
 
 
 def available(slots, seconds=None):
@@ -29,18 +33,24 @@ def token_blocker(remaining):
     return "exhausted" if remaining <= 0 else None
 
 
-def _allowance(db, row):
+def agent_count(db, task_id):
+    return db.execute("""SELECT count(*) + count(CASE
+                         WHEN json_extract(details,'$.review_packet_v1.transport_v2')='ready' THEN 1
+                         END) FROM agents WHERE task_id=?""", (task_id,)).fetchone()[0]
+
+
+def _allowance(db, row, *, agent_cost=1):
     values = life.budget_limits(row["details"]["budgets"])
-    count, started = db.execute("""SELECT count(a.id),t.created_at FROM tasks t
-                                   LEFT JOIN agents a ON a.task_id=t.id WHERE t.id=?""",
-                                (row["task_id"],)).fetchone()
-    if not available(values["max_agents"] - count, time_left(started, values["max_seconds"], time.time())):
+    count = agent_count(db, row["task_id"])
+    started = db.execute("SELECT created_at FROM tasks WHERE id=?", (row["task_id"],)).fetchone()[0]
+    if (values["max_agents"] - count < agent_cost
+            or not available(agent_cost, time_left(started, values["max_seconds"], time.time()))):
         raise ValueError("task dispatch budget exhausted")
     return values, values["max_agents"] - count
 
 
-def limits(db, row):
-    return _allowance(db, row)[0]
+def limits(db, row, *, agent_cost=1):
+    return _allowance(db, row, agent_cost=agent_cost)[0]
 
 
 def _amounts(inputs, outputs, cached):
@@ -77,10 +87,10 @@ def _measurements(db, task_id, source):
         yield row["run_id"], row["agent_id"], job, metrics
 
 
-def balance(db, task_id, *, source=None):
+def balance(db, task_id, *, source=None, sending=None):
     """Count one observation per terminal attempt and each attributed parent row.
 
-    A missing legacy reservation is unknown. A confirmed non-launch costs nothing.
+    A missing legacy reservation is unknown. An unsent review can still have a settled setup.
     Counters for unbound parents are unavailable and reported separately in stats.
     """
     limits = life.budget_limits(json.loads(db.execute(
@@ -115,10 +125,19 @@ def balance(db, task_id, *, source=None):
         for run in {key for key, _ in sessions} - parents:
             account("consumed", {})
     for key, status, raw in db.execute("SELECT id,status,details FROM agents WHERE task_id=?", (task_id,)):
+        details = json.loads(raw)
         if status in ("dispatch_pending", "running"):
-            account("reserved", json.loads(raw).get("reservation_v1", {}))
-        elif status != "not_dispatched":
-            details = json.loads(raw)
+            if key == sending:
+                continue  # The send gate replaces its own reservation with settled setup spend.
+            reservation = details.get("reservation_v1", {})
+            if details.get("review_setup_v2"):
+                # READY estimates cover both turns. Move the measured portion to spent.
+                spent = agents.get(key, {})
+                account("consumed", spent)
+                reservation = {k: max(0, v - (spent.get(k) or 0)) for k, v in reservation.items()
+                               if type(v) is int}
+            account("reserved", reservation)
+        elif status != "not_dispatched" or details.get("review_setup_v2") or key in agents:
             if details.get("route_mismatch") or "route mismatch" in details.get("problems", []):
                 account("consumed", {})
             else:
@@ -127,6 +146,27 @@ def balance(db, task_id, *, source=None):
         entry["remaining"] = (None if entry["unknown"] or entry["limit"] is None else
                               entry["limit"] - entry["consumed"] - entry["reserved"])
     return result
+
+
+def ready_blocker(registry, row, job, setup):
+    """Recheck elapsed time and hard caps before authorizing the already reserved review."""
+    db, task = registry.db, row["task_id"]
+    limits = life.budget_limits(row["details"]["budgets"])
+    if any(limits.get(key) is not None for key in life.TOKEN_LIMITS):
+        reservation = json.loads(job["details"]).get("reservation_v1", {})
+        entries = balance(db, task, source=usage.observations(registry, task), sending=job["id"])
+        counts = setup["settlement"]["reported"]
+        spent = _amounts(counts["inputTokens"], counts["outputTokens"], counts["cachedInputTokens"])
+        for name, entry in entries.items():
+            if entry["limit"] is None:
+                continue
+            if spent[name] is None or entry["remaining"] is None or type(reservation.get(name)) is not int:
+                return f"unknown {name} budget usage after READY setup"
+            if spent[name] >= min(entry["remaining"], reservation[name]):
+                return f"{name} budget exhausted after READY setup"
+    started = db.execute("SELECT created_at FROM tasks WHERE id=?", (task,)).fetchone()[0]
+    if time_left(started, limits["max_seconds"], time.time()) == 0:
+        return "task time budget exhausted after READY setup"
 
 
 def reserve(db, task_id, estimate):
@@ -157,7 +197,7 @@ def _estimate(entries, estimate):
     return amounts
 
 
-def group_capacity(db, row, estimate=None, *, source=None):
+def group_capacity(db, row, estimate=None, *, source=None, maximum=batch.MAX_WRITERS, agent_cost=1):
     """Preview identical per-member estimates against one metering snapshot."""
     values, agents = _allowance(db, row)
     task_id = row["task_id"]
@@ -167,7 +207,7 @@ def group_capacity(db, row, estimate=None, *, source=None):
     entries = balance(db, task_id, source=source)
     reservation = _estimate(entries, estimate)
     remaining = {k: v["remaining"] for k, v in entries.items() if v["limit"] is not None}
-    capacity = min(batch.MAX_WRITERS, agents, parallel, *(left // reservation[k] for k, left in remaining.items()))
+    capacity = min(maximum, agents // agent_cost, parallel, *(left // reservation[k] for k, left in remaining.items()))
     return dict(capacity=capacity, agents=agents, parallel=parallel, remaining=remaining,
                 limits=values, reservation=reservation)
 
@@ -183,6 +223,87 @@ def progress(metrics, *, unchanged_writer=False):
     if (metrics.get("toolsWithoutEdits") or 0) >= 30 or unchanged_writer and tools >= 30:
         return "check_progress"
     return None
+
+
+def _review_failure(job, event):
+    outcome = event.get("review_result_v1", {})
+    violation = outcome.get("violation")
+    problems = set(event.get("problems", ()))
+    if (event.get("review_delivery_failed_v1")
+            or violation in ("delivery", "permission request or cancellation") or problems - {"missing result"}
+            or not usage._completed_settlement(job, event.get("settlement_v1"))):
+        return "delivery"
+    if "missing result" in problems:
+        return "invalid_reply"
+    if not event.get("executed_model"):
+        return "delivery"
+    if violation or outcome.get("legacy"):
+        return "invalid_reply"
+    if job["status"] == event.get("status") == "completed" and outcome.get("complete") is True:
+        return None
+    return "missing_evidence"
+
+
+def review_retry(db, requirements, role, prior, details, attempts):
+    """Read the budget and repeated failures for the proposed packet input."""
+    policy = requirements.get("review_retries_v1")
+    if (not policy or role not in routing.REVIEWS
+            or "review_context_v1" not in details["before"]):
+        return None, []
+
+    def material(before):
+        return {k: v for k, v in before.items() if k not in ("run_id", "generation")}
+
+    identity = (details.get("lens"), details.get("plan_id"), material(details["before"]))
+    failures = {cause: [] for cause in _REVIEW_RETRIES}
+    last = None
+    for job in prior:
+        previous = json.loads(job["details"])
+        if not isinstance(previous["before"], dict) or identity != (
+                previous.get("lens"), previous.get("plan_id"), material(previous["before"])):
+            continue
+        event = review_packet.terminal_event(db, job)
+        cause = _review_failure(job, event)
+        if cause is not None:
+            failures[cause].append((job, previous))
+            if last is None:
+                last = cause, job["request_id"], event.get("progress")
+
+    remaining = {cause: max(0, limit - max(0, len(failures[cause]) - 1))
+                 for cause, limit in _REVIEW_RETRIES.items()}
+    cap = policy["aggregate"]
+    aggregate = None if cap is None else max(0, cap - max(0, attempts - 1))
+    retry = dict(remaining=remaining, aggregate=aggregate, allowed=cap is None or retry_allowed(attempts, cap))
+    if last is None:
+        return retry, []
+    cause, request, progress = last
+    history = failures[cause]
+    retry.update(cause=cause, request_id=request, allowed=retry["allowed"] and remaining[cause] > 0)
+    if len(history) >= 2 or progress in ("stop", "change_approach"):
+        retry["strategy"] = _REVIEW_STRATEGIES[cause]
+    return retry, history
+
+
+def review_backoff(db, retry, history, details, retry_reason):
+    if not retry.get("strategy"):
+        return
+    latest = history[0][1]
+    packet, previous = details["review_packet_v1"], latest["review_packet_v1"]
+    changed = False
+    if retry_reason and all(reviews._reserved(db, job, old) for job, old in history):
+        if retry["cause"] == "delivery":
+            method, old_method = packet.get("transport_v2"), previous.get("transport_v2")
+            changed = ((method is not None and method != old_method)
+                       or (method == old_method and details["launch"]["target"] != latest["launch"]["target"]))
+        elif retry["cause"] == "invalid_reply":
+            changed = packet.get("reinforced_reply") is True and not previous.get("reinforced_reply")
+        else:
+            changed = (set(previous["gaps"]) - set(packet["gaps"])
+                       or set(packet.get("acknowledged_gaps", ())) - set(previous.get("acknowledged_gaps", ()))
+                       or reviews.adds_context(db, history, details))
+    if not changed:
+        raise ValueError(f"repeated blocker requires a reason and changed strategy. To retry, {retry['strategy']}")
+    details["retry_reason"] = life._text(retry_reason)
 
 
 def backoff(db, step_id, role, item_id, details, retry_reason):

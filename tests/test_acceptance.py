@@ -397,7 +397,9 @@ class AcceptanceTests(PipelineFixture):
         self.registry = Registry(self.product)
         self.db = self.registry.db
         self.resume()
-        self.assertFalse(life.requirements(self.registry, self.task)["verified"])
+        requirements = life.requirements(self.registry, self.task)
+        self.assertFalse(requirements["verified"])
+        self.assertNotIn("review_retries_v1", requirements)
         suite = self.root / "test_old.py"
         suite.write_text("import unittest\nclass T(unittest.TestCase):\n def test_a(self): self.skipTest('off')\n")
         result = self.invoke(verification.verify)

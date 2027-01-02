@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from pipeline.checks import _filter_keys, change_index, run_checks
+from pipeline.checks import _filter_keys, change_index, review_facts, run_checks
 from pipeline.privacy import redact
 
 
@@ -161,8 +161,81 @@ class Checks(unittest.TestCase):
         self.assertIn("timeout", result["steps"][0]["reason"])
         self.assertIn("ready", result["steps"][0]["output"])
         self.assertIsNone(result["steps"][0]["exit_code"])
+        self.assertEqual(result["steps"][0]["streams"], {"stdout": True, "stderr": False})
         time.sleep(0.55)
         self.assertFalse(marker.exists())
+
+    def test_check_observations_capture_both_descriptors_without_copying_output(self):
+        script = "import sys; print('stdout text'); print('stderr text', file=sys.stderr); sys.exit(7)"
+        cmd = [sys.executable, "-c", script]
+        observations = run_checks(self.root, {"steps": [step("failure", cmd)]})["steps"][0]
+        self.assertEqual(review_facts(observations), dict(exit_code=7, streams=dict(stdout=True, stderr=True)))
+        self.assertEqual(observations["output"], "")
+        self.assertEqual(observations["failed_hints"], [
+            "Mixed stdout and stderr withheld to protect sensitive values.",
+            "Inspect the failing check in a private terminal."])
+        self.assertNotIn("stdout text", json.dumps(observations))
+        self.assertNotIn("stderr text", json.dumps(observations))
+
+    def test_mixed_formatter_failure_reports_only_allowlisted_details(self):
+        black = self.root / "black"
+        black.write_text("#!/bin/sh\nprintf 'password='\nprintf 'NEVER_SHOW' >&2\nexit 1\n")
+        black.chmod(0o755)
+        result = run_checks(self.root, {"steps": [step("format", [str(black), "--check", "."])]})["steps"][0]
+        self.assertNotIn("NEVER_SHOW", json.dumps(result))
+        self.assertIn("The formatting check reported differences.", result["failed_hints"])
+        self.assertEqual(review_facts(result), dict(exit_code=1, streams=dict(stdout=True, stderr=True),
+                                                    format=dict(tool="black", clean=False)))
+
+    def test_mixed_streams_retain_test_inventory(self):
+        (self.root / "test_mixed.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n    def test_case(self): print('diagnostic')\n")
+        cmd = [sys.executable, "-B", "-m", "unittest", "-v", "test_mixed"]
+        result = run_checks(self.root, {"steps": [step("tests", cmd)]})["steps"][0]
+        self.assertEqual(result["streams"], dict(stdout=True, stderr=True))
+        self.assertEqual(result["output"], "")
+        self.assertEqual(result["status"], "pass")
+        self.assertEqual(result["inventory"]["tests"], [
+            dict(package="", name="test_mixed.T.test_case", status="pass")])
+
+    def test_split_credentials_never_reach_output_or_hints(self):
+        for chunks in ((b"password=", b"NEVER_SHOW\n"),
+                       (b"password=", b"NEVER_SHOW", b"\n"),
+                       (b"pass", b"word=", b"NEVER_SHOW\n")):
+            for first in (1, 2):
+                with self.subTest(first=first, chunks=chunks):
+                    writes = list(zip((first, 3 - first, first), chunks))
+                    script = f"import os\nfor fd, part in {writes!r}: os.write(fd, part)\nraise SystemExit(1)"
+                    cmd = [sys.executable, "-c", script]
+                    result = run_checks(self.root, {"steps": [step("private", cmd)]})["steps"][0]
+                    self.assertEqual(result["streams"], dict(stdout=True, stderr=True))
+                    self.assertNotIn("NEVER_SHOW", json.dumps(result))
+
+    def test_separate_stream_capture_masks_private_key_and_other_stream_body(self):
+        script = ("import os,time; os.write(1,b'-----BEGIN OPENSSH '); time.sleep(0.02); "
+                  "os.write(1,b'PRIVATE KEY-----\\n'); os.write(2,b'NEVER_SHOW\\n'); "
+                  "os.write(2,b'-----END OPENSSH PRIVATE KEY-----\\n')")
+        cmd = [sys.executable, "-c", script]
+        result = run_checks(self.root, {"steps": [step("private", cmd)]})["steps"][0]
+        self.assertEqual(review_facts(result), dict(exit_code=0, streams=dict(stdout=True, stderr=True)))
+        self.assertNotIn("NEVER_SHOW", json.dumps(result))
+
+    def test_grounded_coverage_reports_exclude_raw_output(self):
+        go = self.root / "go"
+        go.write_text("#!/bin/sh\nprintf 'ok  \\tsynthetic/private-path\\t0.001s\\tcoverage: 83.4%% of statements\\n'\n"
+                      "printf 'ok  \\tsynthetic/other\\t0.004s\\tcoverage: 99.99%% of statements\\n'\n")
+        go.chmod(0o755)
+        steps = [step("coverage", [str(go), "test", "-cover", "./..."]),
+                 step("unrecognized", [str(go), "test", "./..."]),
+                 step("compound", shlex.join([str(go), "test", "-cover"]) + " && true")]
+        results = run_checks(self.root, {"steps": steps})["steps"]
+        self.assertEqual(review_facts(results[0])["coverage"], dict(
+            tool="go-test-cover", reports=2, min_basis_points=8340, max_basis_points=9999))
+        self.assertNotIn("private-path", json.dumps(review_facts(results[0])))
+        self.assertNotIn("coverage", review_facts(results[1]))
+        self.assertNotIn("coverage", review_facts(results[2]))
+        with self.assertRaisesRegex(ValueError, "invalid review coverage"):
+            review_facts(dict(results[0], coverage={**results[0]["coverage"], "output": "private"}))
 
     def test_completed_shell_cannot_leave_a_redirected_background_process(self):
         with subprocess.Popen(["sleep", "3"], start_new_session=True) as unrelated:
@@ -226,6 +299,16 @@ class Evidence(unittest.TestCase):
         (self.root / "second.txt").write_text("unstaged\n")
         (self.root / "deleted.py").unlink()
         (self.root / "-new file.py").write_text("untracked\n")
+
+    def test_git_diff_check_records_actual_formatter_status(self):
+        (self.root / "first.py").write_text("whitespace  \n")
+        steps = [step("working", "git diff --check"), step("staged", "git diff --cached --check"),
+                 step("path", ["git", "diff", "--", "--check"])]
+        bad, good, unrelated = (review_facts(row) for row in run_checks(self.root, {"steps": steps})["steps"])
+        self.assertEqual(bad["exit_code"], 2)
+        self.assertEqual(bad["format"], dict(tool="git-diff-check", clean=False))
+        self.assertEqual(good["format"], dict(tool="git-diff-check", clean=True))
+        self.assertNotIn("format", unrelated)
 
     def test_git_evidence_selection_and_commands_ignore_ambient_checkout(self):
         with tempfile.TemporaryDirectory() as folder:

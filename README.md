@@ -41,7 +41,7 @@ flowchart TD
   S1 --> S3["Step 3: Plan Review (completeness + scope)"]
   S3 --> S4["Step 4: Parallel Execution (up to 3 Implementers: auto / shared / isolated / sequential)"]
   S4 --> S45["Step 4.5: Diff Audit & Mandatory Verification"]
-  S45 --> S5["Step 5: Agent Review (5 zero-tool JSON lenses)"]
+  S45 --> S5["Step 5: Agent Review (5 JSON lenses)"]
   S5 --> S6["Step 6: Code Smells Review"]
   S6 --> S7["Step 7: Independent External Review"]
   S7 --> S8["Step 8: Fresh Critical Review (implementation + quality)"]
@@ -243,13 +243,13 @@ tasks always lock built-in defaults.
 | All | `parent` *(fixed Astra High)* | coordinator | Plans, gates steps, builds review packets, adjudicates findings, integrates work |
 | `-1`, `0` | `bootstrap` | `read-only` (`plan`) | Discovers checks, manifests, entry points and missing metadata |
 | `0`–`2` | `research` | `read-only` (`plan`) | Traces architecture, callers, contracts and constraints before planning |
-| `3` | `plan-review` | `read-only` (`plan`, no tools) | Audits plan `completeness` and `scope` / parallel safety |
+| `3` | `plan-review` | `read-only` (`plan`) | Audits plan `completeness` and `scope` / parallel safety |
 | `4` | `implementer` | `scoped-write` (`default`) | Implements one reserved plan item and runs scoped tests (up to 3 parallel) |
 | `4`, `4.5`, `5`–`9` | `fixer` | `scoped-write` (`default`) | Fixes confirmed defects and adds regression tests |
-| `5` | `testing`, `implementation`, `quality`, `documentation`, `simplification` | `read-only` (`plan`, no tools) | Five independent JSON review lenses over the verified diff packet (`implementation` audits the code written by `implementer`) |
-| `6` | `smells` | `read-only` (`plan`, no tools) | Probes hidden coupling, broad catches, stale state and fragile assumptions |
+| `5` | `testing`, `implementation`, `quality`, `documentation`, `simplification` | `read-only` (`plan`) | Five independent JSON review lenses over the verified diff packet (`implementation` audits the code written by `implementer`) |
+| `6` | `smells` | `read-only` (`plan`) | Probes hidden coupling, broad catches, stale state and fragile assumptions |
 | `7` | `external-review` | `read-only` (`plan`) | Independent deep review challenging the full change and earlier verdicts |
-| `8` | `implementation`, `quality` | `read-only` (`plan`, no tools) | Fresh critical re-review of integration and remaining risk |
+| `8` | `implementation`, `quality` | `read-only` (`plan`) | Fresh critical re-review of integration and remaining risk |
 | `9` | `docs` | `scoped-write` (`default`) | Updates approved documentation and checks examples against actual behavior |
 | `10` | `parent` | coordinator | Final status check and local handoff (PR creation stays manual) |
 
@@ -299,15 +299,14 @@ or runs one writer at a time. Use `--require-isolation` to prevent shared
 parallelism. A dependency or one ready item always runs sequentially.
 Inspect `ap execution "$id"` and follow the [group commands](skill/workflow.md#step-4-groups)
 for preview, fenced reservation, native launches, integration and acceptance.
-Reviewers use parent-prepared packets without shell access. The only tool
-exception is [retrieving a truncated external review message](skill/roles.md#truncated-external-review)
-with parent-verified T3 delivery and page evidence.
 
 Stop work before rollback. The installer checks the default product root
 for active group tasks across profiles. Supply `./install.sh rollback
 --registry-home "$product"` for a custom CLI `--home`, repeating the option
 for each additional root. Leave protected tasks on the current release
-through closure. Rollback keeps registries, artifacts and working copies.
+through closure. Finish tasks with new review policies or evidence on a
+compatible release before downgrading. Rollback keeps registries, artifacts
+and working copies.
 
 Follow [the workflow](skill/workflow.md) for task creation, budgets, stage
 gates and local delivery. Apply task constraints, repository rules and CI,
@@ -329,6 +328,63 @@ arbitrary project code. A missing baseline or changed pinned input blocks
 acceptance. Review legitimate CI changes separately and establish a trusted
 baseline before continuing. Partial checks cannot authorize handoff.
 The workflow ends locally with evidence and a draft for human publication.
+
+### Boundary regressions
+
+Projects can add a mandatory blocking step to `.llm/verify.json` before
+task creation. For example, `{"name":"edges","cmd":"python3 -B adapter.py","blocking":true,"boundary":"oracle.json"}`
+uses a project adapter and pinned expected results. Preview the ordered
+inputs with `ap boundary-cases`. When full verification reaches the step,
+it sends the cases on stdin, including conflicts, duplicates, control
+characters and a repeated case.
+Mismatch blocks Step 4.5. With authorization, add `--save-regressions` to
+a full `verify` to preserve the entire failing batch as a private task
+artifact. See the [adapter and replay instructions](skill/workflow.md#boundary-checks)
+and [tested example](tests/test_boundary.py).
+
+## Run packet reviews
+
+Use the [parent shell helpers](skill/SKILL.md) with a bound T3 thread.
+Start Step 3 or a review step from 5 through 8, verify fully and build the
+[required index](skill/workflow.md#implementation-and-review) for 5 through 8.
+Inspect missing roles, retries and possible carries before reserving.
+
+```bash
+ap review-next "$id"
+mutate review-batch --host-workspace "$host_workspace" --capabilities "$caps"
+```
+
+The [review commands](skill/roles.md#review-commands) reserve up to available
+capacity. Use `review-prepare` for one role or lens. Each batch member commits
+separately. On exit 1 keep the returned `requests` and reconcile active IDs
+with `review-next` and T3. Never resend uncertain work.
+
+The parent inspects role-specific excerpts and verified check facts, then
+explicitly submits each exact launch to T3. Direct delivery is the default.
+Choose `--review-transport ready` at reservation if a separate send is
+needed. This retains the role on one clean child and costs two agent
+allowances. Reviewers have no tools except verified paging of their own
+explicitly truncated packet on eligible Codex routes. Use the
+[review-ingest phases](skill/roles.md#verified-packet-delivery) to bind
+actual submissions and whole-thread observations. Inspect
+`ap review-summary "$id"` and adjudicate findings individually.
+
+After disposition on packet tasks with `review_retries_v1`, use
+`review-retry` with the matching prior request ID from `review-next`.
+For older packet tasks, reserve the same role and any plan lens with
+`review-prepare` under the legacy aggregate cap. Those tasks have no
+per-cause retry record. New packet tasks allow three retries for delivery
+failures, two for invalid replies and two for missing evidence per matching
+role, lens and material.
+An explicit `max_retries` also caps the total. Follow the
+[required strategy](skill/roles.md#review-retries) for repeated failures.
+Review policy defaults to strict. For ordinary tasks,
+`new --review-policy adaptive` lets the parent explicitly carry eligible
+Step 5 roles once across a [narrow verified change](skill/workflow.md#step-5-review-policy).
+Ordinary confirmed fixes must reference the current green verification.
+Every edit, including prose, requires proof that tracked files cannot
+expose the change publicly. Tests may call only verified local helpers.
+Uncertain impact requires fresh reviews. Eval and benchmarks exclude adaptive.
 
 ## Operate the registry
 
@@ -398,11 +454,12 @@ For a separate instance use `ap serve --port 8766 --config /absolute/path/to/con
 | Ownership and resumption | [Lifecycle](pipeline/lifecycle.py), [recovery](pipeline/recovery.py), [workspace](pipeline/workspace.py) |
 | Workflow and T3 | [Stages](pipeline/workflow.py), [dispatch](pipeline/dispatch.py), [routing](pipeline/t3.py), [model-router CLI](model-router-cli/model-router), [batches](pipeline/batch.py) |
 | Step 4 groups | [Execution policy](pipeline/execution.py), [isolated patches](pipeline/patches.py), [integration](pipeline/integration.py) |
-| Review and measurement | [Review packets](pipeline/review_packet.py), [operations](pipeline/operations.py) |
-| Verification | [Configuration](pipeline/config.py), [policy](pipeline/policy.py), [checks](pipeline/checks.py), [evidence](pipeline/verification.py) |
+| Review and measurement | [Commands](pipeline/review_commands.py), [packets](pipeline/review_packet.py), [delivery](pipeline/review_transport.py), [impact](pipeline/review_impact.py), [operations](pipeline/operations.py) |
+| Verification | [Configuration](pipeline/config.py), [policy](pipeline/policy.py), [checks](pipeline/checks.py), [boundaries](pipeline/boundary.py), [evidence](pipeline/verification.py) |
 | Reports and migration | [Analytics](pipeline/analytics.py), [offline dashboard](pipeline/dashboard.py), [local server](pipeline/server.py), [web UI](pipeline/web_ui.py), [evals](pipeline/evals.py), [import](pipeline/legacy.py) |
 
-See the [execution modes plan](docs/plans/20261230-execution-modes.md)
+See the [review efficiency plan](docs/plans/20270101-review-efficiency.md),
+[execution modes plan](docs/plans/20261230-execution-modes.md)
 and [execution validation results](docs/execution-validation.md).
 
 Run from the distribution checkout with Git metadata available.

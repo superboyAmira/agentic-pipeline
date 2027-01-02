@@ -8,7 +8,7 @@ import time
 from uuid import uuid4
 
 from . import (batch, budgets, execution, lifecycle as life, patches, receipts, recovery,
-               review_packet, reviews, routing, settings, t3, usage, workspace)
+               review_packet, review_transport as transport, reviews, routing, settings, t3, usage, workspace)
 from .artifacts import plan_id, read_artifact
 from .checks import LENSES
 from .config import MissingMandatoryChecks
@@ -238,7 +238,7 @@ def require_implementation(db, step_id, item_id):
 
 def reserve(registry, task_id, owner, generation, *, role, capabilities, host_workspace=None,
             item_id=None, files=(), lens=None, estimate=None, retry_reason=None, fallback_for=None,
-            review_context=None, allow_redacted_gaps=False):
+            review_context=None, allow_redacted_gaps=False, review_transport=None, expected_review=None):
     from . import verification
     row = life.state(registry.db, task_id)
     _host_root(row, host_workspace)
@@ -256,6 +256,9 @@ def reserve(registry, task_id, owner, generation, *, role, capabilities, host_wo
             role not in routing.REVIEWS
             or requirements.get("routing_v1", {}).get("review_packet_v1") is not True):
         raise ValueError("review context requires an authorized packet review")
+    if review_transport is not None and (review_transport not in transport.METHODS or role not in routing.REVIEWS
+            or requirements.get("routing_v1", {}).get("review_packet_v1") is not True):
+        raise ValueError("delivery requires an authorized packet review transport")
     if policy["mode"] != row["mode"]:
         raise ValueError("task mode differs from routing approval")
     target = routing.select(policy, role, fallback_for)
@@ -271,7 +274,7 @@ def reserve(registry, task_id, owner, generation, *, role, capabilities, host_wo
     agent_id = uuid4().hex
     info = dict(request_id=request, agent_id=agent_id, role=role, item_id=item_id, files=scope)
     fingerprint = proof["fingerprint"] if proof else before["fingerprint"] if not scope else None
-    review_tree = [] if review_context is not None else None
+    review_tree = [] if review_context is not None or review_transport else None
     with life.guard(registry, task_id, owner, generation, kind="dispatch_pending", details=info,
                     expected_fingerprint=fingerprint, tree=before if scope else review_tree) as (db, run):
         if redact(before) != before:
@@ -287,7 +290,9 @@ def reserve(registry, task_id, owner, generation, *, role, capabilities, host_wo
         execution_policy = requirements.get("execution", {})
         if scope and execution_policy:
             execution.protect([dict(files=scope, **effects)], settings.protected_paths(registry, row))
-        limits = _limits(db, row)
+        limits = _limits(db, row, agent_cost=2 if review_transport == "ready" else 1)
+        if review_transport:
+            transport.parent_thread(db, row)
         pending = outstanding(db, task_id)
         if not budgets.available(limits["max_parallel"] - len(active_slots(db, task_id))):
             raise ValueError("parallel budget exhausted")
@@ -353,10 +358,15 @@ def reserve(registry, task_id, owner, generation, *, role, capabilities, host_wo
         if role == "plan-review":
             info.update(lens=lens, plan_id=plan)
             details.update(lens=lens, plan_id=plan)
+        retry, failures = budgets.review_retry(db, requirements, role, prior, details, attempts)
+        if expected_review is not None and expected_review != (step["id"], before, (retry or {}).get("request_id")):
+            raise ValueError("review selection changed, refresh review-next")
         capped = any(limits.get(k) is not None for k in life.TOKEN_LIMITS)
         source = usage.observations(registry, task_id) if capped or fallback_for else None
         routing.authorize(db, row, prior, details, info, step["id"], fallback_for, pending, policy, source)
-        if not budgets.retry_allowed(attempts, limits["max_retries"]):
+        if retry is not None and not retry["allowed"]:
+            raise ValueError("review retry budget exhausted" + (f" for {retry['cause']}" if "cause" in retry else ""))
+        if retry is None and not budgets.retry_allowed(attempts, limits["max_retries"]):
             raise ValueError("retry budget exhausted")
         if capped:
             usage.update(registry, task_id, source=source)
@@ -365,10 +375,15 @@ def reserve(registry, task_id, owner, generation, *, role, capabilities, host_wo
         if role in routing.REVIEWS and "review_context_v1" in before:
             review_packet.prepare(registry, row, step, details, info, requirements, prior,
                                   ranges=review_context, tree=review_tree,
-                                  allow_redacted_gaps=allow_redacted_gaps)
+                                  allow_redacted_gaps=allow_redacted_gaps, transport=review_transport,
+                                  reinforce_reply=bool(retry and retry.get("strategy")
+                                                       and retry.get("cause") == "invalid_reply"))
             if review_tree is not None and inputs(registry, row) != before:
                 raise ValueError("review inputs changed during context capture")
-        budgets.backoff(db, step["id"], role, item_id, details, retry_reason)
+        if retry is None:
+            budgets.backoff(db, step["id"], role, item_id, details, retry_reason)
+        else:
+            budgets.review_backoff(db, retry, failures, details, retry_reason)
         if not scope:
             info["review_request_v1"] = reviews.request_digest(step["id"], role, details)
         if "retry_reason" in details:
@@ -376,7 +391,10 @@ def reserve(registry, task_id, owner, generation, *, role, capabilities, host_wo
         _insert(db, row, step, info, details, attempts)
         if scope:
             verification.invalidate(db, task_id)
-        return dict(**info, launch=launch, attempt=attempts+1, access="scoped-write" if scope else "read-only")
+        result = dict(**info, launch=launch, attempt=attempts+1, access="scoped-write" if scope else "read-only")
+        if review_transport == "ready":
+            result["review_setup"] = transport.setup_request(launch, role, lens)
+        return result
 
 
 def _group_plan(registry, row, current, tree, capabilities, host_workspace, estimate, retry_reason,
@@ -984,17 +1002,28 @@ class _Receipt:
     complete: bool
 
 
-def _assess_review(db, receipt, metrics, reported, *, native):
+def _assess_review(db, receipt, metrics, reported, event, *, native, distinguish_invalid=False):
     job, details, host = receipt.job, receipt.details, receipt.host
     outcome = None
     packet = details.get("review_packet_v1")
     if packet:
         executed = (receipt.observed or {}).get("executedModel")
-        reads = review_packet.transport(db, job, details, host, reported, native=native)
-        outcome = review_packet.assess(packet, details["summary"], legacy=False, reads=reads)
+        if packet.get("transport_v2"):
+            proof = transport.settle(db, job, details, host, reported, native=native)
+            reads = proof["reads"] if proof is not None else None
+            if proof is not None:
+                event["review_transport_v2"] = proof
+        else:
+            reads = review_packet.transport(db, job, details, host, reported, native=native)
+        outcome = review_packet.assess(packet, details["summary"], reads=reads,
+                                       distinguish_invalid=distinguish_invalid)
         if details["result"] == "partial" or not receipt.complete or not executed:
             outcome["complete"] = False
-        if reads is None or any((metrics.get(k) or 0) != reads for k in ("tools", "toolsWithoutEdits")):
+        if reads is None and distinguish_invalid:
+            event["review_delivery_failed_v1"] = True
+        if reads is None and packet.get("transport_v2"):
+            outcome.update(complete=False, violation="delivery")
+        elif reads is None or any((metrics.get(k) or 0) != reads for k in ("tools", "toolsWithoutEdits")):
             outcome.update(complete=False, violation="tool use")
         elif reads:
             outcome["delivery_reads"] = reads
@@ -1079,10 +1108,18 @@ def record(registry, task_id, owner, generation, *, request_id, host, status=Non
     complete = receipts.complete(job, host, identities)
     scoped = (policy and job["role"] == "external-review"
               and details.get("review_packet_v1", {}).get("delivery_v1") == "t3_thread_read")
+    proved = bool(policy and job["role"] in routing.REVIEWS
+                  and details.get("review_packet_v1", {}).get("transport_v2") in transport.METHODS)
     if "reviewDelivery" in host and not (scoped and structured and complete and status == "running" and not adopt):
         raise ValueError("expected a typed external review launch")
     if "reviewActivity" in host and not (scoped and settle and status in ("completed", "partial") and not adopt):
         raise ValueError("expected a native external review settlement")
+    if "reviewDeliveryV2" in host and not (proved and structured and complete and status == "running" and not adopt):
+        raise ValueError("expected a typed review transport launch")
+    if proved and status == "running" and "reviewDeliveryV2" not in host:
+        raise ValueError("verified review launch requires review-ingest --phase running")
+    if "reviewActivityV2" in host and not (proved and settle and status in ("completed", "partial") and not adopt):
+        raise ValueError("expected a native review transport settlement")
     isolated = details["launch"].get("isolation") == "worktree"
     sent = (_group_dispatch(registry.db, job, details)
             if policy and job["role"] in ("implementer", "fixer") and job["work_item_id"] else None)
@@ -1113,7 +1150,7 @@ def record(registry, task_id, owner, generation, *, request_id, host, status=Non
     if status == "running" and previous and previous["structured"] != structured:
         raise ValueError("conflicting T3 launch receipt format")
     if previous and previous["digest"] == digest:
-        if "reviewActivity" in host:
+        if "reviewActivity" in host or "reviewActivityV2" in host:
             raise ValueError("replayed T3 review activity")
         if previous.get("settle", False) != settle:
             raise ValueError("conflicting T3 settlement format")
@@ -1166,6 +1203,8 @@ def record(registry, task_id, owner, generation, *, request_id, host, status=Non
     incoming = None
     if "reviewDelivery" in host:
         event["review_delivery_v1"] = review_packet.delivery(registry.db, job, identities, host["reviewDelivery"])
+    if "reviewDeliveryV2" in host:
+        event["review_delivery_v2"] = transport.bind(registry.db, job, details, identities, host["reviewDeliveryV2"])
     if status == "running" and observed is not None:
         try:
             t3.validate_observed(details["launch"]["target"], observed)
@@ -1179,12 +1218,19 @@ def record(registry, task_id, owner, generation, *, request_id, host, status=Non
         if review_stop and summary is None:
             summary = "Review " + host["status"]
         if settle and (not isinstance(summary, str) or not summary.strip()):
-            summary = None
-            if status in ("completed", "partial") or host.get("failureKind") == "provider":
-                rejected.append("missing result")
+            # An empty packet reply cannot earn credit, but native activity
+            # can still prove delivery independently of the reply verdict.
+            if (status in ("completed", "partial") and details.get("review_packet_v1")
+                    and requirements.get("review_retries_v1") and (summary is None or isinstance(summary, str))):
+                summary = summary or ""
+            else:
+                summary = None
+                if status in ("completed", "partial") or host.get("failureKind") == "provider":
+                    rejected.append("missing result")
+        else:
+            summary = life._text(summary)
         metrics, reported = usage.receipt(details.get("metrics", {}), metrics, rejected, settle=settle)
-        details.update(result=status, summary=None if settle and summary is None else life._text(summary),
-                       observed=observed)
+        details.update(result=status, summary=summary, observed=observed)
         problems.extend(_check_result(registry, row, job, details, observed, metrics, host, settle))
         problems.extend(reason for reason in rejected if reason not in problems)
         if adopt:
@@ -1195,8 +1241,9 @@ def record(registry, task_id, owner, generation, *, request_id, host, status=Non
         elif complete:
             event["settlement_v1"] = details["settlement_v1"] = usage.settlement(host, identities, reported)
         if job["role"] in routing.REVIEWS and status in ("completed", "partial"):
-            outcome = _assess_review(registry.db, receipt, metrics, reported,
-                                     native=scoped and settle and not adopt and not problems)
+            outcome = _assess_review(registry.db, receipt, metrics, reported, event,
+                                     native=(scoped or proved) and settle and not adopt and not problems,
+                                     distinguish_invalid=bool(requirements.get("review_retries_v1")))
             if outcome is not None:
                 event["review_result_v1"] = details["review_result_v1"] = outcome
                 if not outcome["complete"]:
@@ -1226,6 +1273,12 @@ def record(registry, task_id, owner, generation, *, request_id, host, status=Non
             if adopt and not _adoptable(registry, task_id, request_id, automatic, thread=thread, incoming=incoming):
                 raise ValueError("missing completed host evidence")
         _bind(registry, job, identities)
+        setup = event.get("review_delivery_v2", {}).get("setup")
+        saved_setup = receipts.saved_setup(db, job, details) if proved else None
+        if saved_setup and status == "running" and not transport.exact(saved_setup, setup):
+            raise ValueError("conflicting READY setup")
+        if setup:
+            receipts.unique(registry, job, setup["identities"], setup=True)
         if "patch_start_v1" in event:
             binding = event["patch_start_v1"]["binding"]
             _unique_checkout(db, task_id, binding["path"], binding["branch"])
@@ -1260,8 +1313,10 @@ def record(registry, task_id, owner, generation, *, request_id, host, status=Non
             event.update(status=status, problems=problems)
             # Host partial is terminal. Keep it out of recovery.unresolved, but require disposition.
             source = database if database is not None else automatic
+            if proved:
+                metrics = usage.review_measurements(details, saved_setup, metrics, reported)
             measured = dict(job, **identities)
-            if status == "completed" and (adopt or job["role"] in routing.REVIEWS):
+            if proved or status == "completed" and (adopt or job["role"] in routing.REVIEWS):
                 # Meter the incoming receipt with the same evidence a later refresh will see.
                 measured.update(status=status, details=details)
             metrics = usage.measure_child(measured, source, metrics, legacy=database is not None)

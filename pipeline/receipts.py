@@ -26,7 +26,8 @@ def same_run_lineage(initial, terminal) -> bool:
 COLUMNS = {"taskId": "t3_task_id", "childThreadId": "thread_id",
            "environmentId": "environment_id", "runId": "t3_run_id"}
 _HOST = {*COLUMNS, *t3.RUN_IDS, *t3.SETTLEMENT_FIELDS, *t3.TIMING_FIELDS,
-         "status", "clientRequestId", "changedFiles", "checkout", "reviewDelivery", "reviewActivity"}
+         "status", "clientRequestId", "changedFiles", "checkout", "reviewDelivery", "reviewActivity",
+         "reviewDeliveryV2", "reviewActivityV2"}
 _ROUTE = {"providerInstanceId", "driverKind", "model", "options", "executedModel"}
 
 
@@ -136,7 +137,36 @@ def complete(job, host, values):
                     for k in ("t3_task_id", "thread_id", "t3_run_id")))
 
 
-def unique(registry, job, values):
+def saved_setup(db, job, details):
+    """Authenticate the optional pre-send READY record against its fenced event."""
+    from .review_transport import exact
+
+    setup = details.get("review_setup_v2")
+    packet = details.get("review_packet_v1")
+    if setup is None and (not isinstance(packet, dict) or packet.get("transport_v2") != "ready"):
+        return None
+    events = db.execute("""SELECT details FROM events WHERE kind='review_setup'
+        AND task_id=? AND run_id=? AND generation=? AND json_extract(details,'$.request_id')=?""",
+        (job["task_id"], job["run_id"], job["generation"], job["request_id"])).fetchall()
+    if not events and setup is None:
+        return None
+    if (len(events) != 1 or not isinstance(setup, dict)
+            or not exact(json.loads(events[0][0]), dict(request_id=job["request_id"], agent_id=job["id"],
+                                                        review_setup_v2=setup))
+            or any(job[k] != setup["identities"].get(k) for k in ("thread_id", "environment_id"))):
+        raise ValueError("inconsistent READY setup evidence")
+    if setup.get("blocked") == "budget":
+        # Preserve the original setup event and authenticate the later release separately.
+        authorized = db.execute("""SELECT details FROM events WHERE kind='review_send_authorized'
+            AND task_id=? AND run_id=? AND generation=? AND json_extract(details,'$.request_id')=?""",
+            (job["task_id"], job["run_id"], job["generation"], job["request_id"])).fetchall()
+        if len(authorized) == 1 and exact(json.loads(authorized[0][0]),
+                                          dict(request_id=job["request_id"], agent_id=job["id"])):
+            return {k: v for k, v in setup.items() if k != "blocked"}
+    return setup
+
+
+def unique(registry, job, values, *, setup=False):
     def conflict(db):
         own = db is registry.db
         for column, value in values.items():
@@ -148,6 +178,14 @@ def unique(registry, job, values):
                                      AND json_extract(details,?)=?""",
                                   ("$.previous." + column, value)).fetchone()
                     and (not own or job[column] != value)
+                    or column in ("t3_task_id", "t3_run_id") and db.execute(
+                        """SELECT 1 FROM events WHERE kind='agent_result'
+                           AND json_extract(details,?)=?
+                           UNION ALL SELECT 1 FROM events WHERE kind='review_setup'
+                           AND json_extract(details,?)=? AND json_extract(details,'$.agent_id') IS NOT ?""",
+                        ("$.review_delivery_v2.setup.identities." + column, value,
+                         "$.review_setup_v2.identities." + column, value, job["id"] if own and setup else None)
+                    ).fetchone()
                     or (column == "thread_id" and db.execute(
                         "SELECT 1 FROM sessions WHERE thread_id=?", (value,)).fetchone())):
                 return True

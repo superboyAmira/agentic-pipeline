@@ -24,10 +24,12 @@ SOURCE = Path(__file__).resolve().parent
 NAME = "agentic-pipeline"
 LABEL = "local.agentic-pipeline.dashboard"
 MODULES = (
-    "__init__", "__main__", "acceptance", "analytics", "artifacts", "batch", "budgets", "checks", "cli",
+    "__init__", "__main__", "acceptance", "analytics", "artifacts", "batch", "boundary", "budgets", "checks", "cli",
     "config", "dashboard", "dispatch", "evals", "execution", "guidance", "integration", "legacy", "lifecycle", "mutations",
     "operations", "operator_commands", "patches", "policy", "privacy", "receipts", "recovery", "registry",
-    "review_packet", "reviews", "routing", "server", "settings", "t3", "web_ui",
+    "review_commands", "review_context", "review_impact", "review_packet", "review_transport", "reviews",
+    "routing", "server", "settings",
+    "t3", "web_ui",
     "task_commands", "usage", "verification", "workflow", "workflow_commands", "workspace",
 )
 DOCS = ("SKILL.md", "workflow.md", "roles.md", "recovery.md")

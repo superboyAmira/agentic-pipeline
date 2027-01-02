@@ -6,12 +6,13 @@ from pathlib import Path
 import re
 import stat
 
-from . import batch, lifecycle as life, review_packet, settings, t3, usage, workspace
-from .artifacts import _directory, read_artifact
+from . import batch, checks, lifecycle as life, review_impact, review_packet, settings, t3, usage, workspace
+from .artifacts import _directory, read_task_artifact
 from .privacy import REDACTED, redact, safe_json
 
-POLICIES = ("strict", "standard", "extended", "critical")
-_ALLOWED = {"standard": ("documentation", "simplification"), "extended": ("documentation",)}
+POLICIES = ("strict", "standard", "extended", "critical", "adaptive")
+_ALLOWED = {"standard": ("documentation", "simplification"), "extended": ("documentation",),
+            "adaptive": checks.LENSES}
 _RISK = re.compile(
     r"financ|payment|money|billing|ledger|invoice|bank|currency|pricing|balance|accounting|payroll|"
     r"auth|permission|access.control|security|privilege|credential|rbac|acl\b|migrat|schema|"
@@ -39,6 +40,9 @@ def selected(registry, row):
     if (saved != expected or expected.get("level") not in POLICIES
             or expected != policy(expected["level"], row["mode"])):
         raise ValueError("inconsistent review policy")
+    if expected["level"] == "adaptive" and (
+            row["mode"] == "eval" or requirements.get("routing_v1", {}).get("fixed") is not False):
+        raise ValueError("adaptive review requires ordinary task routes")
     return expected
 
 
@@ -47,8 +51,9 @@ def classify(registry, row, index, impacts, tree):
     spec = selected(registry, row)
     if not spec:
         return
-    prior_critical = registry.db.execute("""SELECT 1 FROM events WHERE task_id=? AND kind='review_index'
-        AND json_extract(details,'$.risk') IS NOT 'ordinary' LIMIT 1""", (row["task_id"],)).fetchone()
+    previous, prior_critical = registry.db.execute("""SELECT count(*),
+        max(json_extract(details,'$.risk') IS NOT 'ordinary') FROM events
+        WHERE task_id=? AND kind='review_index'""", (row["task_id"],)).fetchone()
     risk = "critical" if prior_critical else "ordinary"
     if spec["level"] in _ALLOWED and tree is not None:
         patch = index["comparison"]
@@ -57,7 +62,9 @@ def classify(registry, row, index, impacts, tree):
         if row["plan_path"]:
             from .dispatch import plan_text
             inputs.append(plan_text(registry, row))
-        if (not impacts or set(index["impacts"]) - {"logic", "behavior", "refactor", "docs", "comment"}
+        adaptive = spec["level"] == "adaptive"
+        allowed = {"logic", "behavior", "refactor", "docs", "tests" if adaptive else "comment"}
+        if (not impacts or set(index["impacts"]) - allowed
                 or patch["omitted"] or not index["files"] or REDACTED in safe_json(inputs)
                 or redact(index) != index or _RISK.search(json.dumps(inputs, ensure_ascii=False))
                 or any(e.get("critical", True) for e in
@@ -65,6 +72,12 @@ def classify(registry, row, index, impacts, tree):
             risk = "critical"
         # Hash names too. Unchanged unrelated paths never become artifact metadata.
         index["dependencies"] = sorted([settings.layers_digest(path), digest] for path, digest in tree)
+        if adaptive and risk == "ordinary":
+            try:
+                index["adaptive_v1"] = review_impact.snapshot(
+                    Path(row["path"]), index, dict(index["dependencies"]), tree, first=not previous)
+            except (KeyError, ValueError, OSError, SyntaxError, RecursionError, OverflowError):
+                risk = "critical"
     elif spec["level"] == "critical":
         risk = "critical"
     index["review_policy"] = spec
@@ -217,13 +230,42 @@ def _pair(registry, row, step, spec):
         if (binding["step_id"] != step["id"] or event["generation"] != row["generation"]
                 or event["run_id"] != row["run_id"] or binding["run_id"] != row["run_id"]):
             raise ValueError("review run changed")
-        material = json.loads(read_artifact(registry, binding["artifact_id"]))
+        material = json.loads(read_task_artifact(registry, row["task_id"], binding["artifact_id"], kind="index"))
         if (binding.get("index_digest") != settings.layers_digest(material)
                 or material.get("risk") != "ordinary" or material.get("review_policy") != spec
                 or not material.get("dependencies") or material["comparison"]["omitted"]):
             raise ValueError("invalid review index provenance")
         result.append((binding, material, event["id"]))
     return result
+
+
+def _resolved_fixes(db, task_id, start, check_id):
+    """Allow only ordinary confirmed fixes proven by the current full check."""
+    if db.execute("""SELECT 1 FROM findings WHERE task_id=?
+            AND (status IN ('open','confirmed') OR severity IN ('critical','blocker'))""",
+                  (task_id,)).fetchone():
+        return False
+    pending = {}
+    for kind, raw in db.execute("""SELECT kind,details FROM events WHERE task_id=? AND id>?
+            AND kind IN ('finding','verdict') ORDER BY id""", (task_id, start)):
+        event = json.loads(raw)
+        key = event["finding_id"]
+        if kind == "finding":
+            if event["severity"] not in ("info", "minor", "major"):
+                return False
+            pending[key] = "suggestion" if event["suggestion"] else "open"
+        elif key not in pending:
+            return False
+        elif event["verdict"] == "confirmed":
+            pending[key] = "confirmed"
+        elif (pending[key] == "confirmed" and event["verdict"] == "fixed"
+              and event["verification_id"] == check_id):
+            del pending[key]
+        elif pending[key] == "suggestion" and event["verdict"] in ("rejected", "advisory"):
+            del pending[key]
+        else:
+            return False
+    return not pending
 
 
 def _record(registry, row, step, current, role, reason, source=usage._AUTO):
@@ -233,31 +275,42 @@ def _record(registry, row, step, current, role, reason, source=usage._AUTO):
             or reason != redact(reason) or REDACTED in reason):
         raise ValueError("review policy or rationale does not permit carry")
     (new, after, end), (old, before, start) = _pair(registry, row, step, spec)
+    adaptive = spec["level"] == "adaptive"
     if (new != json.loads(step["details"])["index"] or any(new[k] != old[k] for k in
             ("task_id", "run_id", "head", "plan_id", "workspace_id", "layers", "config", "comparison_base"))
-            or after.get("impacts") != ["comment"] or before["staged"] != after["staged"]
+            or (not adaptive and after.get("impacts") != ["comment"]) or before["staged"] != after["staged"]
             or any(new[k] != current[k] for k in ("head", "config", "fingerprint"))):
         raise ValueError("changed review context")
     db = registry.db
     if db.execute("""SELECT 1 FROM events WHERE task_id=? AND id>? AND
            (kind IN ('resume','config','plan')
-            OR (kind='finding' AND json_extract(details,'$.suggestion') IS NOT 1)
-            OR (kind='verdict' AND json_extract(details,'$.verdict') NOT IN ('rejected','advisory'))
+            OR (NOT ? AND kind='finding' AND json_extract(details,'$.suggestion') IS NOT 1)
+            OR (NOT ? AND kind='verdict' AND json_extract(details,'$.verdict') NOT IN ('rejected','advisory'))
             OR (kind='decision' AND json_extract(details,'$.scope') IN ('plan','impact','risk')))""",
-                  (row["task_id"], start)).fetchone():
+                  (row["task_id"], start, adaptive, adaptive)).fetchone():
         raise ValueError("review impact requires reassessment")
     a, b = dict(before["dependencies"]), dict(after["dependencies"])
     delta = after["since_previous"]
     scope = sorted(before["files"])
-    if (not scope or not delta or set(delta) & set(scope) or a.keys() != b.keys()
+    if (not scope or not delta or a.keys() != b.keys()
             or {key for key in a if a[key] != b[key]} != {settings.layers_digest(p) for p in delta}
-            or any(before["fingerprints"][p] != after["fingerprints"].get(p) for p in scope)):
+            or any(before["fingerprints"][p] != after["fingerprints"].get(p) for p in scope if p not in delta)):
         raise ValueError("changed review scope or dependencies")
-    for path in delta:
-        key = settings.layers_digest(path)
-        if (after["unstaged"].get(path) != "M" or path in after["staged"]
-                or not _unchanged_code(Path(row["path"]), path, a[key], b[key])):
-            raise ValueError("unproven comment-only impact")
+    extra = {}
+    if adaptive:
+        from . import verification
+        required = review_impact.required(before, after, a)
+        if role in required or "review_context_v1" not in current:
+            raise ValueError("adaptive policy requires fresh review")
+        if not _resolved_fixes(db, row["task_id"], start, current["review_context_v1"]["check"]["id"]):
+            raise ValueError("review impact requires reassessment")
+        extra["adaptive_v1"] = dict(delta=delta, fresh_required=required)
+    else:
+        for path in delta:
+            key = settings.layers_digest(path)
+            if (path in scope or after["unstaged"].get(path) != "M" or path in after["staged"]
+                    or not _unchanged_code(Path(row["path"]), path, a[key], b[key])):
+                raise ValueError("unproven comment-only impact")
     jobs = db.execute("""SELECT * FROM agents WHERE step_id=? AND task_id=? AND role=?
         AND status='completed' ORDER BY rowid DESC""", (step["id"], row["task_id"], role)).fetchall()
     material = [pair for pair in current["material"] if pair[0] != new["artifact_id"]]
@@ -269,7 +322,7 @@ def _record(registry, row, step, current, role, reason, source=usage._AUTO):
         details = json.loads(job["details"])
         original = details.get("before")
         if "review_context_v1" in expected:
-            # Carry matches the original check, not the new comment-only verification.
+            # Carry matches the original check independently of the new verification.
             check = original["review_context_v1"]["check"]
             expected = dict(expected, review_context_v1=dict(expected["review_context_v1"], check=check))
         if (original == expected and authenticated(db, row, job, details)
@@ -278,6 +331,10 @@ def _record(registry, row, step, current, role, reason, source=usage._AUTO):
                     AND kind='agent_result' AND json_extract(details,'$.reviewer_v1.id')=?""",
                     (row["task_id"], start, end, job["id"])).fetchone()):
             if "review_context_v1" in original:
+                if adaptive:
+                    if details["review_packet_v1"]["gaps"]:
+                        raise ValueError("incomplete original review scope")
+                    verification.require_original_check(registry, old, check)
                 for excerpt in review_packet.excerpts(details):
                     key = settings.layers_digest(excerpt["path"])
                     if not a.get(key) or a[key] != b.get(key):
@@ -292,19 +349,26 @@ def _record(registry, row, step, current, role, reason, source=usage._AUTO):
                 stable_dependencies=settings.layers_digest(sorted((k, v) for k, v in a.items() if b[k] == v)),
                 dependencies=settings.layers_digest(before["dependencies"]),
                 new_dependencies=settings.layers_digest(after["dependencies"]),
-                inputs=settings.layers_digest(current), reason=reason)
+                inputs=settings.layers_digest(current), reason=reason, **extra)
 
 
-def carried(registry, row, step, current, role, source):
+def _carry_events(registry, row, step, role):
     index = json.loads(step["details"]).get("index", {})
-    rows = registry.db.execute("""SELECT details FROM events WHERE task_id=? AND run_id=? AND generation=?
+    return registry.db.execute("""SELECT details FROM events WHERE task_id=? AND run_id=? AND generation=?
         AND kind='review_carried' AND json_extract(details,'$.role')=?
         AND json_extract(details,'$.new_proof.artifact_id')=?""",
         (row["task_id"], row["run_id"], row["generation"], role, index.get("artifact_id"))).fetchall()
-    if len(rows) != 1:
-        return False
-    saved = json.loads(rows[0][0])
+
+
+def carried(registry, row, step, current, role, source, *, eligible=None):
+    rows = _carry_events(registry, row, step, role)
     try:
+        if not rows and eligible is not None:
+            _record(registry, row, step, current, role, "Preview", source)
+            eligible.append(role)
+        if len(rows) != 1:
+            return False
+        saved = json.loads(rows[0][0])
         return saved == _record(registry, row, step, current, role, saved["reason"], source)
     except (OSError, ValueError, KeyError, TypeError):
         return False
@@ -313,20 +377,21 @@ def carried(registry, row, step, current, role, source):
 def carry(registry, task_id, owner, generation, *, role, reason):
     from . import dispatch, verification
     row = life.state(registry.db, task_id)
-    step = dispatch.active(registry.db, task_id)
     proof = verification.snapshot(registry, task_id)
-    verification.require_index(registry, step, proof)
-    current = dispatch.review_inputs(registry, row, proof)
-    try:
-        source = usage.observations(registry, task_id)
-        event = _record(registry, row, step, current, role, reason, source)
-    except (KeyError, TypeError) as exc:
-        raise ValueError("invalid review provenance") from exc
+    source = usage.observations(registry, task_id)
+    event = {}
     with life.guard(registry, task_id, owner, generation, kind="review_carried", details=event,
                     expected_fingerprint=proof["fingerprint"]) as (db, _):
         verification.unchanged(db, row)
+        step = dispatch.active(db, task_id)
+        verification.require_index(registry, step, proof)
         dispatch.require_idle(db, task_id)
         verification.require_green(registry, proof)
-        if carried(registry, row, step, current, role, source):
+        current = dispatch.review_inputs(registry, row, proof)
+        try:
+            event.update(_record(registry, row, step, current, role, reason, source))
+        except (KeyError, TypeError) as exc:
+            raise ValueError("invalid review provenance") from exc
+        if _carry_events(registry, row, step, role):
             raise ValueError("duplicate review carry")
         return event

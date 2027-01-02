@@ -252,7 +252,7 @@ def occupancy(measurement, session, window, now, compaction=None, *, model=None)
 
 
 def _budget(db, task, limits, now, balance):
-    count = db.execute("SELECT count(*) FROM agents WHERE task_id=?", (task["id"],)).fetchone()[0]
+    count = budgets.agent_count(db, task["id"])
     parallel = len(active_slots(db, task["id"]))
     seconds = budgets.time_left(task["created_at"], limits["max_seconds"], now)
     return dict(agents=max(0, limits["max_agents"]-count), parallel=max(0, limits["max_parallel"]-parallel),
@@ -271,11 +271,13 @@ _BRIEFS = {
 }
 
 
-def _dispatch(db, row, result, step, role, before, **fields):
+def _dispatch(registry, row, result, step, role, before, **fields):
+    db = registry.db
     budget = result["remaining"]
     item = fields.get("item_id")
     prior, lens, attempts = dispatch.attempt_history(db, row, step["id"], role, item, before,
                                                     lens=fields.get("lens"), plan=fields.get("plan_id"))
+    details = dict(before=before, scope=fields.get("files", []), lens=lens, plan_id=fields.get("plan_id"))
     if role in review_packet.OBJECTIVES and "review_context_v1" in before:
         missing = review_packet.amendment(db, prior, before, lens)
         packet_hint = dict(mode="packet-only", tools=[], missing=missing,
@@ -284,9 +286,22 @@ def _dispatch(db, row, result, step, role, before, **fields):
         if redacted:
             packet_hint["redaction_gaps"] = redacted
         fields["review_packet_v1"] = packet_hint
-    budget["retries"] = max(0, budget["max_retries"] - max(0, attempts-1))
-    if not budgets.retry_allowed(attempts, budget["max_retries"]):
-        return "checkpoint_budget_exhausted"
+        requirements = life.requirements(registry, row["task_id"])
+        retry, _ = budgets.review_retry(db, requirements, role, prior, details, attempts)
+    else:
+        retry = None
+    if retry is None:
+        budget["retries"] = max(0, budget["max_retries"] - max(0, attempts-1))
+        if not budgets.retry_allowed(attempts, budget["max_retries"]):
+            return "checkpoint_budget_exhausted"
+    else:
+        result["review_retry"] = dict(retry, role=role, lens=lens, missing=missing)
+        budget["max_retries"] = requirements["review_retries_v1"]["aggregate"]
+        left = retry["remaining"].get(retry.get("cause"))
+        remaining = [n for n in (left, retry["aggregate"]) if n is not None]
+        budget["retries"] = min(remaining) if remaining else None
+        if not retry["allowed"]:
+            return "checkpoint_budget_exhausted"
     if not budgets.available(min(budget["agents"], budget["parallel"]), budget["seconds"]):
         return "checkpoint_budget_exhausted"
     for key in budget["limited"]:
@@ -295,9 +310,9 @@ def _dispatch(db, row, result, step, role, before, **fields):
             return "refresh-usage"
         if blocker:
             return "checkpoint_budget_exhausted"
-    if attempts:
-        details = dict(before=before, scope=fields.get("files", []), lens=fields.get("lens"),
-                       plan_id=fields.get("plan_id"))
+    if retry is not None and retry.get("strategy"):
+        return "inspect_retry_inputs"
+    if retry is None and attempts:
         try:
             budgets.backoff(db, step["id"], role, item, details, None)
         except ValueError:
@@ -307,7 +322,7 @@ def _dispatch(db, row, result, step, role, before, **fields):
     return "dispatch"
 
 
-def _action(registry, row, result, now, source):
+def _action(registry, row, result, now, source, review):
     db, task_id = registry.db, row["task_id"]
     life._reservations(db, row)
     try:
@@ -404,7 +419,7 @@ def _action(registry, row, result, now, source):
             if row["mode"] != "quick" or item["status"] != "pending":
                 if not item["files"]:
                     return "confirm_writer_scope"
-                action = _dispatch(db, row, result, active, item["role"], tree,
+                action = _dispatch(registry, row, result, active, item["role"], tree,
                                    item_id=item["item_id"], files=item["files"])
                 if (action == "dispatch" and item["role"] == "implementer"
                         and row["mode"] != "quick" and life.requirements(registry, task_id).get("execution")):
@@ -463,20 +478,29 @@ def _action(registry, row, result, now, source):
         required = ([f"plan-review/{lens}" for lens in dispatch.PLAN_LENSES]
                     if name == "3" else dispatch.ROLES[name])
         inputs = dispatch.review_inputs(registry, row, current)
-        reused = []
-        done = workflow.review_coverage(registry, row, active, inputs, source=source, reused=reused)
+        reused, eligible = [], []
+        credited = [] if review is not None else None
+        done = workflow.review_coverage(registry, row, active, inputs, source=source, reused=reused,
+                                        eligible=eligible, credited=credited)
+        if review is not None:
+            review.update(before=inputs, done=done, carried=reused, eligible=eligible, credited=credited)
         missing = [role for role in required if role not in done]
         result["coverage"].update(reviewed=sorted(done), carried=reused, missing=missing)
+        if name == "5" and result["review_policy"]["level"] == "adaptive":
+            result["coverage"].update(eligible_carries=eligible,
+                                      fresh_required=[role for role in missing if role not in eligible])
         if missing:
             role, _, lens = missing[0].partition("/")
             fields = dict(lens=lens, plan_id=proof["plan_id"]) if lens else {}
             if name in workflow.REVIEWS:
                 fields["index_id"] = json.loads(active["details"])["index"]["artifact_id"]
-            return _dispatch(db, row, result, active, role, inputs, **fields)
+            return _dispatch(registry, row, result, active, role, inputs, **fields)
         if name == "3":
             try:
                 workflow._approved_plan(registry, row)
-                workflow._review(registry, row, active, proof, source)
+                if inputs["config"] != proof["config"]:
+                    raise ValueError("changed review inputs")
+                workflow.require_plan_approval_order(registry.db, row["task_id"], active["id"])
             except ValueError:
                 return "approve_current_plan"
     if name == "10":
@@ -492,7 +516,7 @@ def _action(registry, row, result, now, source):
     return "finish"
 
 
-def next_action(registry, task_id, *, view="normal", context=None, window=None):
+def next_action(registry, task_id, *, view="normal", context=None, window=None, review=None):
     if view not in VIEWS:
         raise ValueError("invalid guidance view")
     db, now = registry.db, time.time()
@@ -521,7 +545,7 @@ def next_action(registry, task_id, *, view="normal", context=None, window=None):
     try:
         result["review_policy"] = reviews.selected(registry, row) or {"level": "strict"}
         result["execution"] = analytics.execution(registry, task_id)
-        result["next_action"] = _action(registry, row, result, now, source)
+        result["next_action"] = _action(registry, row, result, now, source, review)
     except (ValueError, OSError) as exc:
         result.update(next_action="inspect_blocker", stalled=True)
         if view == "diagnostic":

@@ -324,6 +324,19 @@ def receipt(previous, reported, problems, *, settle):
         return metrics, {}
 
 
+def review_measurements(details, setup, metrics, reported):
+    """Combine individual READY and review counters exactly once, including lost launches."""
+    from .review_transport import measurements
+
+    if _review_packet(details).get("transport_v2") != "ready":
+        return metrics
+    binding = details.get("receipt_v1", {}).get("event", {}).get("review_delivery_v2", {})
+    setup = setup or binding.get("setup")
+    if not setup:
+        return dict(metrics, **dict.fromkeys(_FIELDS))
+    return measurements(dict(setup=setup), metrics, reported)
+
+
 def _below_known(explicit, confirmed):
     """Missing counters can add spend, never offset already measured turns."""
     inputs = outputs = cached = uncached = 0
@@ -431,6 +444,13 @@ def require_routes(registry, task_id, *, item_id=None, source=_AUTO):
         raise ValueError("completed agent usage model mismatch")
 
 
+def _review_packet(details):
+    packet = details.get("review_packet_v1")
+    if isinstance(packet, dict) and isinstance(packet.get("digest"), str) and packet["digest"]:
+        return packet
+    return {}
+
+
 def _review_projection(rows, job, details, explicit):
     """Distinguish a proven review-only receipt from a pending post-READY projection."""
     from .routing import REVIEWS
@@ -441,8 +461,9 @@ def _review_projection(rows, job, details, explicit):
         details = json.loads(details)
     result = details.get("review_result_v1") or {}
     record = details.get("settlement_v1") or {}
+    packet = _review_packet(details)
     if (details.get("result") != "completed" or details.get("problems") != [] or details.get("scope") != []
-            or not details.get("review_packet_v1") or result.get("complete") is not True
+            or not packet or "transport_v2" in packet or result.get("complete") is not True
             or result.get("missing") != [] or not _completed_settlement(job, record)
             or record.get("reported") != explicit or not all(_count(explicit.get(k)) for k in _FIELDS)):
         return None
@@ -480,10 +501,14 @@ def _merge(rows, model, previous, *, provider=None, details=None, defer_route=Fa
     # Preserve the original run counters. Only thread-wide claims constrain thread totals.
     review = _review_projection(rows, job, details, explicit) if job is not None and explicit else None
     claims = {} if review else explicit
+    saved_details = json.loads(details) if isinstance(details, str) else details or {}
+    setup_only = job is not None and job["status"] == "not_dispatched" and saved_details.get("review_setup_v2")
+    pending_ready = not setup_only and len(rows) < 2 and _review_packet(saved_details).get("transport_v2") == "ready"
     conflict = (not defer_route and route_mismatch(model, {"usageModels": evidence}, provider=provider, details=details)
                 and not pending_alias(job, details, evidence, rows)
                 or any(r.get("conflict") for r in rows)
-                or any(totals[k] is not None and totals[k] != value for k, value in claims.items()))
+                or not pending_ready
+                and any(totals[k] is not None and totals[k] != value for k, value in claims.items()))
     # Keep only digests of host turn IDs, timestamps and counts, never host bodies.
     confirmed = {}
     for row in rows:
@@ -504,7 +529,7 @@ def _merge(rows, model, previous, *, provider=None, details=None, defer_route=Fa
                                      turns=totals["turns"], covered=totals["covered"]))
     if conflict or _below_known(claims, confirmed.values()):
         mark_conflict(result)
-    elif review == "pending" or any(row.get("incomplete") for row in rows):
+    elif review == "pending" or pending_ready or any(row.get("incomplete") for row in rows):
         # Retain explicit evidence for the next refresh without charging an unfinished turn.
         result.update(dict.fromkeys(_FIELDS))
         result["usageCoverage"] = "incomplete"
@@ -585,7 +610,8 @@ def changes(db, task_id, database, *, parents_only=False):
         return
     if not parents_only:
         for job in db.execute("""SELECT * FROM agents WHERE task_id=? AND thread_id IS NOT NULL
-                                 AND status IN ('stopped','completed','failed','cancelled')""", (task_id,)):
+                                 AND status IN ('stopped','completed','failed','cancelled','not_dispatched')""",
+                              (task_id,)):
             prior = json.loads(job["details"]).get("metrics", {})
             metrics = measure_child(job, database, prior)
             if metrics != prior:

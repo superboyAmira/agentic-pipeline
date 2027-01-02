@@ -220,7 +220,7 @@ def _owner_evidence(row, new_owner, proof):
             "source": life._text(proof.get("source"))}
 
 
-def _settle_recovered(registry, row, job, details, proof, values, current, tree):
+def _settle_recovered(registry, row, job, details, proof, values, current, tree, setup):
     """Keep adoption separate from the host's proof of termination."""
     from .dispatch import _check_writer, _paths, review_inputs, stopped_review
     from .settings import layers_digest
@@ -252,6 +252,7 @@ def _settle_recovered(registry, row, job, details, proof, values, current, tree)
             problems.append("invalid host file attribution")
     metrics, reported = usage.receipt(details.get("metrics", {}), proof.pop("metrics", None),
                                       problems, settle=True)
+    metrics = usage.review_measurements(details, setup, metrics, reported)
     observed = proof.pop("observed", None)
     if observed is not None:
         try:
@@ -305,6 +306,7 @@ def _jobs(registry, row, evidence, repairs, snapshot, current, tree):
             repairs.append(receipts.correct(registry, row, job["request_id"], proof, reason, snapshot))
         job = db.execute("SELECT * FROM agents WHERE id=?", (job["id"],)).fetchone()
         details = json.loads(job["details"])
+        setup = receipts.saved_setup(db, job, details)
         repaired = details.get("repaired_v1")
         if repaired and proof.get("status") != repaired:
             raise ValueError("contradictory repaired T3 settlement")
@@ -332,13 +334,21 @@ def _jobs(registry, row, evidence, repairs, snapshot, current, tree):
                     or proof.get("clientRequestId", job["request_id"]) != job["request_id"]
                     or any(proof.get(k) is not None for k in ("taskId", "childThreadId", "environmentId",
                                                               *t3.RUN_IDS))
-                    or any(job[k] is not None for k in ("t3_task_id", "thread_id", "t3_run_id", "environment_id"))):
+                    or job["t3_task_id"] is not None or job["t3_run_id"] is not None
+                    or not setup and (job["thread_id"] is not None or job["environment_id"] is not None)):
                 raise ValueError("cannot rule out T3 dispatch")
+            if setup:
+                # Only the review send was ruled out. Retain the settled setup for refresh.
+                details["metrics"] = setup["settlement"]["reported"]
+                db.execute("UPDATE agents SET details=? WHERE id=?", (safe_json(details), job["id"]))
         elif not correcting:
             receipts.bind(registry, job, values)
         source = life._text(proof.get("source"))
         if complete:
-            _settle_recovered(registry, row, job, details, proof, values, current, tree)
+            _settle_recovered(registry, row, job, details, proof, values, current, tree, setup)
+        elif setup and status != "not_dispatched":
+            # The send may have run. Setup alone cannot bound the cost of the thread.
+            usage.save(db, job, {})
         # Host completion alone never constitutes an accepted result.
         db.execute("UPDATE agents SET status=?,updated_at=? WHERE id=?",
                    ("not_dispatched" if task is None else "stopped", time.time(), job["id"]))

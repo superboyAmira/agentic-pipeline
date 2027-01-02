@@ -28,10 +28,22 @@ _HEADER = re.compile(r"(?im)\b(authorization|(?:set-)?cookie)\s*:\s*[^\r\n]+")
 _SOURCE_KEY = re.compile(
     r"""(?im)^[+ -]?[ \t]*(?:-[ \t]+)?["']?[\w.-]*(?:""" + _SECRET.pattern + r""")[\w.-]*["']?[ \t]*:"""
 )
+_ASSIGNMENT_KEY = (r"""(?<![\w.-])[\w.-]*(?:""" + _SECRET.pattern +
+                   r""")[\w.-]*["']?[ \t]*[:=][ \t]*""")
 _ASSIGNMENT = re.compile(
-    r"""(?ix)(?<![\w.-])([\w.-]*(?:pass(?:word|wd|phrase)|secret|token|api[-_ ]?key|"""
-    r"""private[-_ ]?key|access[-_ ]?key|credential|authorization|cookie)[\w.-]*"""
-    r"""["']?[ \t]*[:=][ \t]*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&}]+)"""
+    r"(?ix)(" + _ASSIGNMENT_KEY + r""")("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&}]+)"""
+)
+# A leading delimiter alone is not evidence of a computed value. Check for
+# literals before line masking can separate them from the assignment.
+_WRAPPED_LITERAL = re.compile(
+    _ASSIGNMENT_KEY + r"""
+    (?:
+        [rubf]{0,2} (?: "{3} | '{3} )
+      | `[^`\n]*\n
+      | (?: [(\[{\\] | \r?\n )
+        (?: [\s(\[{\\] | \#[^\n]* | //[^\n]* )*+
+        [rubf]{0,2} ["'`]
+    )""", re.I | re.X,
 )
 _CODE_RHS = re.compile(
     r"""^(?:[\[\]{}()*&]|"""
@@ -63,6 +75,19 @@ def _sub_assignment(match: re.Match) -> str:
 
 def _has_secret_assignment(line: str) -> bool:
     return any(not _is_code_rhs(m.group(2)) for m in _ASSIGNMENT.finditer(line))
+
+
+def _wrapped_literal(text: str) -> bool:
+    if not _SECRET.search(text):
+        return False
+    if _WRAPPED_LITERAL.search(text):
+        return True
+    if not text.startswith("diff --git "):
+        return False
+    # A deleted expression can separate an unchanged key from the new literal.
+    lines = text.splitlines(keepends=True)
+    return any(_WRAPPED_LITERAL.search("".join(line[1:] for line in lines if line.startswith((" ", side))))
+               for side in ("-", "+"))
 
 
 def unique_fields(pairs):
@@ -98,7 +123,7 @@ def redact(value):
             else:
                 cleaned = redact(decoded)
                 return value if cleaned == decoded else json.dumps(cleaned, ensure_ascii=False)
-        if _CHAT_TEXT.search(value):
+        if _CHAT_TEXT.search(value) or _wrapped_literal(value):
             return REDACTED
         text = _PRIVATE.sub(REDACTED, value)
         text = _HEADER.sub(r"\1: " + REDACTED, text)
@@ -125,6 +150,8 @@ def safe_json(value) -> str:
 
 def redact_output(text: str) -> str:
     """Mask complete log lines, including assignment values containing spaces."""
+    if _wrapped_literal(text):
+        return REDACTED
     return redact("".join(
         REDACTED + ("\n" if line.endswith("\n") else "")
         if _HEADER.search(line) or _has_secret_assignment(line) else line
@@ -136,7 +163,7 @@ def sensitive_name(name: str) -> bool:
     """Reject likely secret or transcript files, including hidden directories."""
     return bool(_TRANSCRIPT.search(name) or re.search(
         r"(?i)(?:^\.env(?:\.|$)|^\.(?:ssh|aws|gnupg|npmrc|netrc|pypirc|git)$|"
-        r"^id_(?:rsa|ed25519|ecdsa)|secret|credential|password|token|"
+        r"^id_(?:rsa|ed25519|ecdsa)|secret|credential|password|token|client[-_ ]?key|"
         r"\.(?:pem|key|p12|pfx|jks|keystore)$|^(?:messages|conversation)\.)",
         name,
     ) or redact(name) != name)
