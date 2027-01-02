@@ -5,7 +5,8 @@ from io import StringIO
 import json
 from unittest.mock import patch
 
-from pipeline import budgets, cli, dispatch, receipts, t3, usage, verification, workflow
+from pipeline import budgets, cli, dispatch, receipts, review_commands, t3, usage, verification, workflow
+from pipeline.privacy import safe_json
 from tests.test_reviews import PacketFixture
 from tests.test_t3 import capabilities, settled, task
 
@@ -71,6 +72,67 @@ class ReviewCommands(PacketFixture):
         self.ingest(job, running, "running")
         return self.ingest(job, terminal)
 
+    def test_auto_compact_ready_then_direct_with_one_allowance_left(self):
+        self.start(thread_id="parent", budgets=dict(max_agents=3))
+        auto = ("--review-transport", "auto", "--compact")
+        ready, = self.launch("review-batch", *auto)["requests"]
+        self.assertNotIn("launch", ready)
+        self.assertEqual(ready["review_packet_v1"]["transport_v2"], "ready")
+        _, saved = dispatch._job(self.db, self.task, ready["request_id"])
+        self.assertEqual(saved["review_packet_v1"], ready["review_packet_v1"])
+        self.assertEqual(self.complete(dict(ready, launch=saved["launch"]))["status"], "completed")
+        self.assertIn("budget", self.launch("review-prepare", *auto, code=2)["error"])
+        direct, = self.launch("review-prepare", *auto, "--exact-delegation")["requests"]
+        self.assertNotIn("review_setup", direct)
+        self.assertEqual(direct["review_packet_v1"]["transport_v2"], "direct")
+        _, saved = dispatch._job(self.db, self.task, direct["request_id"])
+        self.assertEqual(saved["launch"], direct["launch"])
+        self.assertEqual(self.complete(direct)["status"], "completed")
+
+    def test_compact_summary_marks_abbreviated_reports_and_preserves_findings(self):
+        self.start(thread_id="parent")
+        job, = self.launch("review-prepare")["requests"]
+        running, terminal = self.observations(job)
+        report = "Review details. " * 100
+        reply = dict(json.loads(terminal["receipt"]["summary"]), summary=report)
+        terminal["receipt"]["summary"] = terminal["items"][-1]["text"] = json.dumps(reply)
+        self.ingest(job, running, "running")
+        self.assertEqual(self.ingest(job, terminal)["status"], "completed")
+        self.invoke(workflow.finding, agent_id=job["agent_id"], severity="major",
+                    path="source", line=1, summary="Check the boundary")
+        compact = self.command("review-summary", "--compact")
+        full = self.command("review-summary")
+        self.assertEqual(full["reviews"][0]["summary"], report)
+        self.assertEqual(compact["reviews"][0], dict(full["reviews"][0], summary=report[:512], truncated=True))
+        for key in ("next_action", "finding_id", "finding_groups", "carried", "waiting", "retries"):
+            self.assertEqual(compact[key], full[key])
+        self.assertLess(len(safe_json(compact).encode()), len(safe_json(full).encode()))
+
+    def test_compact_preparation_reduces_same_reservations(self):
+        self.start(thread_id="parent")
+        for method, submission in (("direct", "launch"), ("ready", "review_setup")):
+            full = self.launch("review-prepare", "--review-transport", method)
+            compact = review_commands._output(full, True)
+            self.assertEqual(compact["requests"][0][submission], full["requests"][0][submission])
+            packet = safe_json(full["requests"][0]["launch"]["task"])
+            encoded = safe_json(compact)
+            self.assertEqual(encoded.count(packet), 1 if method == "direct" else 0)
+            self.assertLess(len(encoded.encode()), len(safe_json(full).encode()))
+
+    def test_compact_redacts_before_shortening(self):
+        report = "Details " + "x" * 493 + " sk-" + "y" * 20
+        compact = review_commands._output(dict(reviews=[dict(summary=report)]), True)
+        self.assertNotIn("sk-", compact["reviews"][0]["summary"])
+        self.assertIn("[REDACTED]", compact["reviews"][0]["summary"])
+
+    def test_compact_summary_stays_bounded_after_cli_redaction(self):
+        report = "x" * 504 + " token=myfunc(123)"
+        compact = review_commands._output(dict(reviews=[dict(summary=report)]), True)
+        preview, = json.loads(safe_json(compact))["reviews"]
+        self.assertTrue(preview["truncated"])
+        self.assertLessEqual(len(preview["summary"]), 512)
+        self.assertNotIn("token=m", preview["summary"])
+
     def test_plan_batch_and_busy_replay(self):
         self.run_task("full", plan=task(1, "source"), thread_id="parent", budgets=dict(max_parallel=2))
         for step in ("0", "1", "2"):
@@ -102,6 +164,9 @@ class ReviewCommands(PacketFixture):
             coverage.assert_called_once()
         self.assertEqual(result["reviews"][0]["agent_id"], job["agent_id"])
         self.assertEqual(result["fresh_required"], result["missing"])
+        compact = self.command("review-summary", "--compact")
+        for key in ("eligible_carries", "fresh_required", "carried"):
+            self.assertEqual(compact[key], result[key])
 
     def test_adaptive_preview_defers_coverage_until_verification_and_index(self):
         self.run_task("review-only", thread_id="parent", review_policy="adaptive")
@@ -110,8 +175,8 @@ class ReviewCommands(PacketFixture):
         self.begin("5")
         with patch.object(workflow, "review_coverage", wraps=workflow.review_coverage) as coverage:
             for expected in ("review-index", "verify"):
-                for command in ("review-next", "review-summary"):
-                    state = self.command(command)
+                for args in (("review-next",), ("review-summary",), ("review-summary", "--compact")):
+                    state = self.command(*args)
                     self.assertEqual(state["next_action"], expected)
                     self.assertEqual(state["waiting"], [])
                     self.assertNotIn("eligible_carries", state)
@@ -174,6 +239,10 @@ class ReviewCommands(PacketFixture):
         self.assertEqual(result["decisions"][-1]["verdict"], "rejected")
         self.assertEqual([g["members"][0]["status"] for g in result["finding_groups"]], ["rejected", "open"])
         self.assertEqual(result["reviews"][0]["summary"], "Reviewed the comparison.")
+        compact = self.command("review-summary", "--compact")
+        for key in ("reviews", "decisions", "possible_duplicates", "fix_groups", "finding_groups", "active"):
+            self.assertEqual(compact[key], result[key])
+        self.assertEqual(files(), before)
         self.db.execute("UPDATE agents SET details=json_set(details,'$.summary','forged') WHERE id=?",
                         (first["agent_id"],))
         self.assertEqual(self.command("review-summary")["reviews"], [])
@@ -207,8 +276,10 @@ class ReviewCommands(PacketFixture):
         self.launch(*args, code=2)
         args = ("review-retry", "--request-id", retry["request_id"])
         self.launch(*args, code=2)
-        final = self.launch(*args, "--retry-reason", "Tighten reply shape")["requests"][0]
-        self.assertIn("reinforced reply", final["review_retry"]["strategy"])
+        compact = self.launch(*args, "--retry-reason", "Tighten reply shape", "--compact",
+                              "--review-transport", "auto", "--exact-delegation")
+        final, = compact["requests"]
+        self.assertIn("reinforced reply", compact["retries"][job["role"]]["strategy"])
         self.assertTrue(final["review_packet_v1"]["reinforced_reply"])
         self.assertEqual(self.complete(final)["status"], "completed")
 
@@ -248,6 +319,9 @@ class ReviewCommands(PacketFixture):
         state = self.command("review-next")
         self.assertEqual(state["unresolved"][0]["request_id"], job["request_id"])
         self.assertEqual(state["retries"][job["role"]]["cause"], "delivery")
+        compact = self.command("review-summary", "--compact")
+        for key in ("unresolved", "retries", "next_action", "request_id"):
+            self.assertEqual(compact[key], state[key])
 
     def test_setup_replay_identity_and_unsent_recovery(self):
         self.start(thread_id="parent")
@@ -439,8 +513,11 @@ class ReviewCommands(PacketFixture):
             return reserve(*args, **kwargs)
 
         with patch.object(dispatch, "reserve", side_effect=fail_second):
-            result = self.launch(code=1)
+            result = self.launch("review-batch", "--compact", code=1)
         self.assertEqual(result["failed"], "implementation")
+        self.assertEqual(result["error"], "second failed")
+        self.assertEqual(result["recovery"], "review-next")
+        self.assertIn("implementation", result["waiting"])
         self.assertEqual(len(result["requests"]), 1)
         self.assertEqual(result["active"], self.command("review-next")["active"])
         next_batch = self.launch()

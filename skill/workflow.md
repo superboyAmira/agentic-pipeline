@@ -63,6 +63,13 @@ criteria block item acceptance or final delivery. Report noncritical gaps.
 Use `ap evals mutate --suite regression` only as a bundled sensitivity check.
 It cannot prove coverage of the checkout or replace the parent gate.
 
+For required CLI behavior use a named, protected check that fails on a
+wrong result. If the step is `cli-help`, include
+`{"id":"help","step":"cli-help"}` in the creation-time `obligations` array.
+Reviewers see step status, exit, stream presence and criterion status.
+Keep raw output private. See [format evidence](roles.md#review-packets)
+for `gofmt -l`, which can exit zero with differences.
+
 ## Boundary checks
 
 When the project opts in, inspect its trusted adapter and expected results
@@ -396,10 +403,14 @@ before `accept-group`. Never reapply the patches.
   Inspect the private patch, omissions, paths, untracked files and delta via
   `ap artifact "$id"` and `ap artifact "$id" --name "$name"`.
   Check `ap review-next "$id"`, decide any [Step 5 carry](#step-5-review-policy),
-  then [reserve and deliver](roles.md#review-commands) each missing packet.
+  then [reserve and deliver](roles.md#review-commands) each missing packet
+  with `--compact --review-transport auto` where supported.
   Require a fresh child per attempt. Inspect automatic `excerpts` and
   check facts. For missing dependencies use authorized source lines via
-  [`--review-context`](roles.md#review-packets). A reviewer can flag gaps
+  [`--review-context`](roles.md#review-packets). For missing check evidence
+  inspect the protected step and criterion. If verification must change,
+  reconcile all attempts and repeat the full gate and index before fresh
+  reviews. A reviewer can flag gaps
   but cannot authorize paths. At Step 7 inspect concrete counterexamples,
   predicted versus expected behavior and missing regression tests.
   Preserve retry limits, current checks and the full change under review.
@@ -461,6 +472,11 @@ Do not chain carry, transfer it across a takeover or apply it to critical,
 uncertain or disputed impact. On refusal obtain a fresh review. Always keep
 mandatory reviewers independent and inspect remaining roles with
 `ap next "$id" --view diagnostic`.
+
+In a local replay after five initial reviews, a supported docs and tests
+edit required five fresh roles under strict and two under adaptive
+(documentation and testing) after explicit carries. Changing a test
+import required all five again. These counts measure that fixture only.
 
 During reviews keep the plan, index, workspace, configuration and review
 artifacts fixed. **Adding a review with `mutate reviews` changes the input

@@ -70,6 +70,50 @@ class RolePacketTests(PacketFixture):
         return self.invoke(dispatch.reserve, role=role, capabilities=capabilities(),
                            review_transport="direct", **options)
 
+    def test_added_calls_prefer_late_definitions_over_incidental_mentions(self):
+        filler = "// unrelated\n" * 120
+        self.tracked({**{f"clients/a{i}.go": "store.Fetch(key)\n" for i in range(12)},
+                      "lib/unsafe.go": "func Fetch() {}\npassword: |\n  NEVER_SEND\n",
+                      "lib/store.go": "// Fetch is used here\n" + filler + "func (s *Store) Fetch(key string) {}\n",
+                      "lib/parse.py": "# parse_key\n" + filler + "def parse_key(key): return key\n"})
+        self.start("return store.Fetch(parse_key(key))\n", thread_id="parent")
+        packet = self.transport("quality")["launch"]["task"]
+        excerpts = json.loads(packet)["sections"]["excerpts"]
+        self.assertEqual([e["path"] for e in excerpts[:2]], ["lib/parse.py", "lib/store.go"])
+        self.assertIn("def parse_key(", excerpts[0]["text"])
+        self.assertIn("func (s *Store) Fetch(", excerpts[1]["text"])
+        self.assertLessEqual(len(excerpts), 5)
+        self.assertNotIn("NEVER_SEND", packet)
+
+    def test_receiver_declaration_and_control_flow_do_not_select_unrelated_go_files(self):
+        self.tracked({**{f"lib/a{i}.go": f"func Other{i}() {{ if (true) {{}} }}\n" for i in range(6)},
+                      "tests/store_test.go": "func TestSave() { store.Save() }\n"})
+        self.start("func (s *Store) Save() { if (s == nil) { return } }\n", thread_id="parent")
+        excerpts = json.loads(self.transport("quality")["launch"]["task"])["sections"]["excerpts"]
+        self.assertEqual([e["path"] for e in excerpts], ["tests/store_test.go"])
+
+    def test_added_declarations_do_not_exhaust_call_budget(self):
+        self.tracked({"lib/records.py": "def validate_record(): pass\n"})
+        self.start("".join(f"def test_{i}(): validate_record()\n" for i in range(24)), thread_id="parent")
+        excerpts = json.loads(self.transport("quality")["launch"]["task"])["sections"]["excerpts"]
+        self.assertEqual([e["path"] for e in excerpts], ["lib/records.py"])
+
+    def test_plan_symbol_selects_definition_after_mandatory_source(self):
+        self.tracked({"lib/parser.go": "// parser\n" * 100 + "func ParseRecord() {}\n"})
+        plan = task(1, "source") + "Use `ParseRecord` to validate input.\n"
+        self.run_task("full", plan=plan, thread_id="parent")
+        self.begin("0")
+        self.assertTrue(self.invoke(verification.verify)["green"])
+        self.end("0")
+        for step in ("1", "2"):
+            self.begin(step)
+            self.end(step)
+        self.begin("3")
+        body = json.loads(self.transport("plan-review")["launch"]["task"])
+        excerpts = body["sections"]["excerpts"]
+        self.assertEqual([e["path"] for e in excerpts], ["source", "lib/parser.go"])
+        self.assertIn("func ParseRecord(", excerpts[1]["text"])
+
     def test_role_selection_exact_overrides_and_legacy_packets(self):
         self.tracked({"tests/test_source.py": "from source import changed_behavior\n" + "# test context\n" * 40,
                       "docs/source.md": "# source usage\nDetails for changed_behavior\n",
@@ -137,15 +181,32 @@ class RolePacketTests(PacketFixture):
         self.assertFalse(review_packet.assess(job["review_packet_v1"], json.dumps(reply))["complete"])
 
     def test_check_facts_are_current_authenticated_and_free_of_logs(self):
-        self.configure("python3 -c 'import sys; print(\"RAW_STDOUT\"); print(\"RAW_STDERR\", file=sys.stderr)'")
+        gofmt = self.home / "gofmt"
+        gofmt.write_text("#!/bin/sh\nexit 0\n")
+        gofmt.chmod(0o755)
+        cli_check = "python3 -c 'import sys; print(\"RAW_STDOUT\"); print(\"RAW_STDERR\", file=sys.stderr)'"
+        self.rules.write_text(json.dumps(dict(steps=[dict(name="cli-help", cmd=cli_check),
+                                                     dict(name="fmt", cmd="gofmt -l .")])))
         self.git("add", ".llm")
         self.git("commit", "-qm", "run observable check")
-        self.start(thread_id="parent")
+        with patch.dict(os.environ, PATH=str(self.home) + os.pathsep + os.environ["PATH"]):
+            self.start(thread_id="parent", acceptance=dict(obligations=[dict(id="help", step="cli-help")]))
         job = self.transport("quality")
         body = json.loads(job["launch"]["task"])
-        self.assertEqual(body["sections"]["checks"]["steps"], [dict(
-            name="test", status="pass", exit_code=0, streams=dict(stdout=True, stderr=True))])
+        checks = body["sections"]["checks"]
+        self.assertEqual(checks["steps"], [
+            dict(name="cli-help", status="pass", exit_code=0, streams=dict(stdout=True, stderr=True)),
+            dict(name="fmt", status="pass", exit_code=0, streams=dict(stdout=False, stderr=False),
+                 format=dict(tool="gofmt", clean=True))])
+        self.assertEqual(checks["criteria"], [dict(id="help", step="cli-help", item=None,
+                                                 critical=True, status="verified")])
+        self.assertNotIn("gofmt -l", job["launch"]["task"])
         self.assertNotIn("RAW_", job["launch"]["task"])
+        self.assertIn("reply.packet", body["rules"])
+        self.assertNotIn("reinforced_reply", job["review_packet_v1"])
+        wrong = dict(body["reply"], packet=body["binding"], summary="Reviewed")
+        self.assertEqual(review_packet.assess(job["review_packet_v1"], json.dumps(wrong),
+                                              distinguish_invalid=True)["violation"], "invalid reply")
         row = life.state(self.db, self.task)
         before = dispatch.inputs(self.registry, row)
         bound = before["review_context_v1"]["check"]

@@ -59,7 +59,8 @@ def register(subparsers):
         parser.add_argument("--group-id", required=True)
         parser.add_argument("--reason", required=True)
     command("review-next", review_commands.next_review, readonly=True)
-    command("review-summary", review_commands.summary, readonly=True)
+    parser = command("review-summary", review_commands.summary, "compact", readonly=True)
+    parser.add_argument("--compact", action="store_true", help="Preview credited reports up to 512 characters each")
     parser = command("review-ingest", review_commands.ingest, "request_id", "phase")
     parser.add_argument("--request-id", required=True)
     parser.add_argument("--phase", choices=("setup", "running", "terminal"), default="terminal")
@@ -72,10 +73,17 @@ def register(subparsers):
         ("review-batch", review_commands.prepare, ("batch",)),
         ("review-retry", review_commands.prepare, (*single, "request_id")),
     ):
-        parser = command(name, fn, *fields, *extra)
-        parser.add_argument("--review-transport", choices=("direct", "ready"),
-                            default=None if name == "dispatch" else "direct",
-                            help="Require verified direct or dedicated READY packet delivery")
+        review = name != "dispatch"
+        options = ("compact", "exact_delegation") if review else ()
+        parser = command(name, fn, *fields, *extra, *options)
+        transports = ("direct", "ready", "auto") if review else ("direct", "ready")
+        parser.add_argument("--review-transport", choices=transports,
+                            default="direct" if review else None, help="Verified review packet delivery method")
+        if review:
+            parser.add_argument("--exact-delegation", action="store_true",
+                                help="Adapter supports exact task forwarding. Auto uses READY without this flag")
+            parser.add_argument("--compact", action="store_true",
+                                help="Return pending work and only the immediate launch or READY setup")
         parser.add_argument("--estimate", type=receipts.parse,
                             help="JSON inputTokens, outputTokens and optional cachedInputTokens")
         parser.add_argument("--host-workspace", type=Path, required=True,

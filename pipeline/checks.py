@@ -504,9 +504,16 @@ _GO_COVERAGE = re.compile(
     r"ok *\t([^\s]+)\t\d+\.\d+s\tcoverage: (\d{1,3})(?:\.(\d{1,2}))?% of statements")
 
 
-def _metrics(command, code, stdout, truncated):
+def _metrics(command, code, stdout, truncated, streams):
     if code is None:
         return {}
+    # gofmt -l exits zero even for differences. Inspect the original command
+    # before shell parsing can discard a redirection or unwrap a pipeline.
+    words = re.split(r"[ \t]+", command.strip(" \t")) if isinstance(command, str) else command
+    if (code == 0 and streams["stderr"] is False and type(streams["stdout"]) is bool and len(words) >= 3
+            and re.fullmatch(r"(/[\w./+-]*/)?gofmt", words[0]) and words[1] == "-l"
+            and all(re.fullmatch(r"[\w./+][\w./+-]*", path) for path in words[2:])):
+        return dict(format=dict(tool="gofmt", clean=not streams["stdout"]))
     if isinstance(command, str):
         parts = list(policy._command_parts(policy._strip_comments(command.replace("\\\n", ""))))
         if len(parts) != 1 or parts[0][1]:
@@ -554,10 +561,13 @@ def review_facts(step):
     result = dict(exit_code=code, streams=streams)
     if "format" in step:
         value = step["format"]
-        exits = {"git-diff-check": (0, 2), "black": (0, 1), "ruff": (0, 1)}
+        exits = {"git-diff-check": (0, 2), "black": (0, 1), "ruff": (0, 1), "gofmt": (0,)}
         if (not isinstance(value, dict) or set(value) != {"tool", "clean"}
-                or not isinstance(value["tool"], str) or code not in exits.get(value["tool"], ())
-                or value["clean"] is not (code == 0)):
+                or not isinstance(value["tool"], str) or code not in exits.get(value["tool"], ())):
+            raise ValueError("invalid review formatter evidence")
+        listing = value["tool"] == "gofmt"
+        clean = not streams["stdout"] if listing else code == 0
+        if listing and streams["stderr"] is not False or value["clean"] is not clean:
             raise ValueError("invalid review formatter evidence")
         result["format"] = value
     if "coverage" in step:
@@ -622,7 +632,7 @@ def _step(root, step, timeout, *, expected=None):
             else:
                 reason = "protected verification inputs changed during check"
         result.update(exit_code=code, output=output, truncated=truncated, streams=streams)
-        result.update(_metrics(spec, code, stdout, truncated))
+        result.update(_metrics(spec, code, stdout, truncated, streams))
         if code == 0 and not reason:
             result["status"] = "pass"
         else:

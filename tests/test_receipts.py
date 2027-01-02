@@ -17,6 +17,8 @@ from tests.test_t3 import settled, task
 
 
 class ReviewTransportTests(PacketFixture):
+    prefix = "Act as the review sub-agent for this task.\n\n"
+
     def reserve_transport(self, method, *, catalog=None, **options):
         from tests.test_t3 import capabilities
 
@@ -43,7 +45,7 @@ class ReviewTransportTests(PacketFixture):
         with patch("sys.stdin", StringIO(json.dumps(setup))):
             return self.invoke(review_commands.ingest, request_id=job["request_id"], phase="setup")["send"]
 
-    def delivery(self, job, *, paging=False, ready=False, missing=None):
+    def delivery(self, job, *, paging=False, ready=False, missing=None, prefix=""):
         launch = job["launch"]
         ids = self.native(job)
         thread, run = ids["childThreadId"], ids["childRunId"]
@@ -57,7 +59,7 @@ class ReviewTransportTests(PacketFixture):
             setup_run = run + ".setup"
             setup_ids = dict(ids, clientRequestId=init["clientRequestId"], childRunId=setup_run,
                              taskId=ids["taskId"] + ".setup")
-            items.extend([self.prompt(setup_run, 0, init["task"]),
+            items.extend([self.prompt(setup_run, 0, prefix + init["task"]),
                           self.item(setup_run, 1, "assistant_message", "READY"),
                           self.item(setup_run, 2, "checkpoint", "[]")])
             sent = review_transport.send_request(launch, thread)
@@ -65,14 +67,14 @@ class ReviewTransportTests(PacketFixture):
                                       metrics=metrics.copy(), summary="READY"),
                          arguments=init, thread=self.thread(setup_ids, items), items=items.copy(), truncated=False)
             binding = dict(submission=review_transport.submission(sent))
-        incoming = self.prompt(run, len(items), launch["task"])
+        incoming = self.prompt(run, len(items), launch["task"] if ready else prefix + launch["task"])
         items.append(incoming)
         if ready:
             binding["started"] = dict(delivery="started", threadId=thread, runId=run, taskId=ids["taskId"],
                                       **{k: incoming[k] for k in ("position", "itemId", "messageId")})
         if paging:
             items.append(self.item(run, len(items), "assistant_message", "I’ll read the packet."))
-            content = launch["task"].encode("utf-16-le")
+            content = incoming["text"].encode("utf-16-le")
             for offset in range(0, len(content) // 2, 20000):
                 args = dict(threadId=thread, itemId=incoming["itemId"], maxCharsPerItem=20000)
                 if offset:
@@ -165,6 +167,8 @@ class ReviewTransportTests(PacketFixture):
         self.assertNotIn("review_setup", job)
         self.assertEqual(budgets.agent_count(self.db, self.task), 1)
         running, terminal = self.delivery(job)
+        terminal["host"]["reviewActivityV2"]["items"][0].update(
+            messageId=None, createdBy=None, creationSource="server", senderThreadId=None)
         self.record(job, running, "running")
         result = self.record(job, terminal)
         self.assertEqual(result["status"], "completed")
@@ -173,6 +177,50 @@ class ReviewTransportTests(PacketFixture):
         self.assertNotIn("items", json.dumps(result))
         with self.assertRaisesRegex(ValueError, "replayed T3 review activity"):
             self.record(job, terminal)
+
+    def test_wrapped_direct_proves_native_pages_and_origin_but_submits_original(self):
+        self.start("".join(f"some changed line {i}\n" for i in range(1150)), thread_id="parent",
+                   routes=dict(approved=True, source="fixture-codex", roles={"quality": {"primary": "astra"}}))
+        job = self.reserve_transport("direct")
+        launch = job["launch"]
+        running, terminal = self.delivery(job, paging=True, prefix=self.prefix)
+        bad = deepcopy(running)
+        bad["host"]["reviewDeliveryV2"]["submission"] = review_transport.submission(
+            dict(launch, task=self.prefix + launch["task"]))
+        with self.assertRaisesRegex(ValueError, "review submission"):
+            self.record(job, bad, "running")
+        self.record(job, running, "running")
+        row = self.db.execute("SELECT * FROM agents WHERE id=?", (job["agent_id"],)).fetchone()
+        details = dict(json.loads(row["details"]), observed=terminal["observed"], summary=terminal["summary"])
+        _, short = self.delivery(job, prefix=self.prefix)
+        unpaged = dict(details, summary=short["summary"])
+        self.assertIsNotNone(review_transport.settle(self.db, row, unpaged, short["host"], short["metrics"], native=True))
+        for change in (dict(messageId=None), dict(messageId=""), dict(createdBy=None), dict(creationSource=None),
+                       dict(creationSource="server"), dict(senderThreadId=None), dict(senderThreadId="other")):
+            host = deepcopy(short["host"])
+            host["reviewActivityV2"]["items"][0].update(change)
+            with self.subTest(change=change):
+                self.assertIsNone(review_transport.settle(self.db, row, unpaged, host, short["metrics"], native=True))
+        for prefix in ("", self.prefix * 2, self.prefix[:-1], self.prefix + "extra"):
+            _, altered = self.delivery(job, paging=True, prefix=prefix)
+            host = altered["host"]
+            if not prefix:  # Correct native prompt, but pages cover the bare packet.
+                host["reviewActivityV2"]["items"][0] = terminal["host"]["reviewActivityV2"]["items"][0]
+            with self.subTest(prefix=prefix):
+                self.assertIsNone(review_transport.settle(self.db, row, details, host, altered["metrics"], native=True))
+        result = self.record(job, terminal)
+        self.assertEqual(result["status"], "completed")
+        self.assertGreater(result["review_transport_v2"]["reads"], 1)
+        self.assertEqual(result["review_transport_v2"]["activity"],
+                         review_transport.layers_digest(terminal["host"]["reviewActivityV2"]))
+
+    def test_other_provider_cannot_wrap_direct(self):
+        self.start(thread_id="parent")
+        job = self.reserve_transport("direct")
+        self.assertNotEqual(job["launch"]["target"]["providerInstanceId"], "codex")
+        running, terminal = self.delivery(job, prefix=self.prefix)
+        self.record(job, running, "running")
+        self.assertNotIn("review_transport_v2", self.record(job, terminal))
 
     def test_requested_context_retry_widens_verified_surroundings(self):
         source = b"// neighboring code\n" * 30 + b"func changed_behavior() {}\n" + b"// more code\n" * 50
@@ -207,7 +255,7 @@ class ReviewTransportTests(PacketFixture):
         self.assertIn("arrival", json.loads(job["launch"]["task"]))
         self.assertNotIn("freshContext", review_transport.send_request(job["launch"], self.native(job)["childThreadId"]))
         self.assertEqual(budgets.agent_count(self.db, self.task), 2)
-        running, terminal, setup = self.delivery(job, paging=True, ready=True)
+        running, terminal, setup = self.delivery(job, paging=True, ready=True, prefix=self.prefix)
         inline = deepcopy(running)
         setup["thread"].update(sol, runtimeMode="auto", interactionMode="plan")
         proof = review_commands._setup(setup, job["launch"]["target"])
@@ -226,6 +274,9 @@ class ReviewTransportTests(PacketFixture):
             self.record(job, bad, "running")
         for tamper in (
             lambda s: s["host"].update(childRunId=self.native(job)["childRunId"]),
+            lambda s: s["activity"]["items"][0].update(creationSource="server"),
+            lambda s: s["activity"]["items"][0].update(
+                sha256=review_transport.sha(self.prefix * 2 + job["review_setup"]["task"])),
             lambda s: s["activity"]["items"][1].update(sha256=review_transport.sha("READY.")),
             lambda s: s["activity"].update(runCount=2),
             lambda s: s["activity"].update(readOnly=True),
@@ -280,6 +331,11 @@ class ReviewTransportTests(PacketFixture):
         self.record(job, running, "running")
         row = self.db.execute("SELECT * FROM agents WHERE id=?", (job["agent_id"],)).fetchone()
         details = dict(json.loads(row["details"]), observed=terminal["observed"], summary=terminal["summary"])
+        _, second, _ = self.delivery(job, ready=True)
+        second["host"]["reviewActivityV2"]["items"][3].update(
+            sha256=review_transport.sha(self.prefix + job["launch"]["task"]))
+        self.assertIsNone(review_transport.settle(self.db, row, dict(details, summary=second["summary"]),
+                                                  second["host"], second["metrics"], native=True))
         for tamper in (
             lambda p: p.update(runCount=3),
             lambda p: p.update(truncated=False),

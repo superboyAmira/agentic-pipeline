@@ -5,7 +5,7 @@ import time
 
 from . import (budgets, dispatch, guidance, lifecycle as life, receipts, review_packet,
                review_transport as transport, reviews, usage, workflow)
-from .privacy import safe_json
+from .privacy import REDACTED, redact, safe_json
 
 
 def _key(role, lens):
@@ -96,12 +96,38 @@ def next_review(registry, task_id, *, include_summary=False):
     return state
 
 
-def summary(registry, task_id):
-    return next_review(registry, task_id, include_summary=True)
+def _output(state, compact):
+    """Project only parent output after reservation and coverage checks."""
+    if not compact:
+        return state
+    result = {k: v for k, v in state.items() if k not in ("required", "reviewed")}
+    if "requests" in state:
+        result["requests"] = []
+        for job in state["requests"]:
+            submission = "review_setup" if "review_setup" in job else "launch"
+            fields = ("request_id", "agent_id", "role", "lens", "review_packet_v1", submission)
+            result["requests"].append({k: job[k] for k in fields if k in job})
+        return result
+    result["reviews"] = []
+    for review in state["reviews"]:
+        report = redact(review["summary"])
+        preview = dict(review, summary=report[:512])
+        # Cutting a computed assignment can make safe_json expand its partial value.
+        if len(redact(preview["summary"])) > 512:
+            preview["summary"] = REDACTED
+        if preview["summary"] != report:
+            preview["truncated"] = True
+        result["reviews"].append(preview)
+    return result
+
+
+def summary(registry, task_id, *, compact=False):
+    return _output(next_review(registry, task_id, include_summary=True), compact)
 
 
 def prepare(registry, task_id, owner, generation, *, capabilities, host_workspace, review_transport="direct",
-            estimate=None, role=None, lens=None, request_id=None, batch=False, **options):
+            estimate=None, role=None, lens=None, request_id=None, batch=False, compact=False,
+            exact_delegation=False, **options):
     """Commit one independently fenced request at a time. Never resubmit active requests."""
     db = registry.db
     row = life.state(db, task_id)
@@ -109,6 +135,8 @@ def prepare(registry, task_id, owner, generation, *, capabilities, host_workspac
     step = dispatch.active(db, task_id)
     dispatch._host_root(row, host_workspace)
     state, before, _ = _selection(registry, row, step)
+    if review_transport == "auto":
+        review_transport = "direct" if exact_delegation is True else "ready"
     if lens and role not in (None, "plan-review"):
         raise ValueError("only plan-review accepts a lens")
     choices = []
@@ -125,11 +153,11 @@ def prepare(registry, task_id, owner, generation, *, capabilities, host_workspac
     state["requests"] = []
     if not choices:
         if batch:
-            return state
+            return _output(state, compact)
         raise ValueError("no matching outstanding review or retry")
     limits = life.budget_limits(row["details"]["budgets"])
     if batch and len(state["active"]) >= limits["max_parallel"]:
-        return state
+        return _output(state, compact)
     capacity = budgets.group_capacity(db, row, estimate, source=usage.observations(registry, task_id),
                                       maximum=len(choices) if batch else 1,
                                       agent_cost=2 if review_transport == "ready" else 1)["capacity"]
@@ -153,7 +181,7 @@ def prepare(registry, task_id, owner, generation, *, capabilities, host_workspac
         state["requests"].append(job)
         state["active"].append(dict(request_id=job["request_id"], status="dispatch_pending", key=key))
         state["waiting"].remove(key)
-    return state
+    return _output(state, compact)
 
 
 def _fields(raw, keys):

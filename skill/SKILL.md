@@ -93,14 +93,16 @@ request or change host settings to avoid a prompt.
 
 For Step 3 and Steps 5 through 8 use the [review commands](roles.md#review-commands).
 Bind the real parent thread. After verification and any required index,
-inspect `ap review-next "$id"`, reserve with `mutate review-batch` or
-`mutate review-prepare`, submit each exact launch through T3 yourself and
-use `mutate review-ingest` for native evidence. Prefer direct delivery.
-If exact insertion requires a separate send, choose `--review-transport ready`
-at reservation and retain the verified role on that dedicated child.
+inspect `ap review-next "$id"`. Prefer `--compact --review-transport auto`
+on `review-batch`, `review-prepare` and `review-retry`. Add `--exact-delegation`
+only for a verified adapter that forwards the exact task in one turn.
+Otherwise auto requires READY setup and a separate exact send on the
+same child. Confirm host support before reservation. Submit each returned
+action yourself and use `mutate review-ingest` for native evidence.
 No reviewer shell. Only an eligible Codex reviewer may retrieve its own
 explicitly truncated packet under the [delivery rules](roles.md#verified-packet-delivery).
-Inspect `ap review-summary "$id"` and adjudicate findings yourself.
+Use `ap review-summary "$id" --compact` for triage. Inspect the full
+`ap review-summary "$id"` before adjudicating findings yourself.
 Leave `max_retries` unset for [per-cause quotas](roles.md#review-retries).
 Read roles.md before choosing
 `new --routes` or `new --routes-file PATH --route-source REF`. Use `new --benchmark` for fixed benchmarks.
@@ -172,8 +174,9 @@ remaining directory is unowned and blocks reinstallation. Inspect and
 preserve those files separately before retrying. Never force a replacement.
 
 Before rollback stop work and verify compatibility with every active
-profile. Finish tasks with new review policies or proof on a compatible
-release before downgrading. The installer refuses rollback while any task holds an execution
+profile. Older releases may reject wrapped activity or `gofmt` facts.
+Finish affected tasks first or resume with the matching release and
+original evidence. The installer refuses rollback while any task holds an execution
 group lease, including paused and expired reservations. It checks the
 default product root. Add `--registry-home "$product"` for **each** custom
 `--home`. Keep the current release until those tasks are closed.

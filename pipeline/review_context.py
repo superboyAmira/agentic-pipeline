@@ -18,7 +18,14 @@ _ORDER = {
     "external-review": ("entry", "code", "test", "docs"),
 }
 _NAMES = re.compile(r"[\w./+@-]+")
-_SYMBOL = re.compile(r"(?m)^[-+ ]\s*(?:(?:async\s+)?def|class|fn|function|func|interface|type)\s+([a-zA-Z_]\w{3,})")
+# Shared by git grep -E and the excerpt anchor. Use literal spaces and tabs
+# so both engines recognize the same declarations, including Go receivers.
+_DEFINITION = "[ \t]*((async[ \t]+)?def|class|fn|function|func([ \t]+\\([^)]*\\))?|interface|type)[ \t]+"
+_SYMBOL = re.compile(r"^[-+ ]" + _DEFINITION + r"(?P<name>[a-zA-Z_]\w{0,95})\b")
+_CALL = re.compile(r"\b([a-zA-Z_]\w{1,95})[ \t]*\(")
+_KEYWORDS = {"async", "case", "catch", "class", "def", "elif", "else", "fn", "for", "func", "function",
+             "if", "interface", "return", "switch", "type", "while", "with", "yield"}
+_QUOTED = re.compile(r"`((?:[a-zA-Z_]\w*\.)*[a-zA-Z_]\w{1,95})`")
 
 
 def _kind(path):
@@ -39,14 +46,27 @@ def _stem(path):
     return re.sub(r"[._-](?:test|spec)$", "", name)
 
 
-def _references(root, head, terms):
-    if not terms:
-        return set()
-    flags = [flag for name in terms for flag in ("-e", name)]
-    listing = workspace._git(root, "grep", "--no-textconv", "-I", "-l", "-z", "-i", "-w", "-F",
+def _matching_files(root, head, *flags):
+    listing = workspace._git(root, "grep", "--no-textconv", "-I", "-l", "-z",
                              *flags, head, "--", absent=(1,))
     prefix = head.encode() + b":"
     return {record[len(prefix):] for record in listing.split(b"\0") if record.startswith(prefix)}
+
+
+def _terms(diff, prose, named, stems):
+    """Prioritize explicit identifiers and added calls within the shared grep budget."""
+    explicit = set(_CALL.findall(prose)) - _KEYWORDS
+    explicit.update(word.split(".")[-1] for word in _QUOTED.findall(prose) if word not in named)
+    calls = set()
+    fallback = {s for s in stems if 4 <= len(s) <= 96 and s.isidentifier()}
+    for line in diff.splitlines():
+        match = _SYMBOL.match(line)
+        if match and len(match["name"]) >= 4:
+            fallback.add(match["name"])
+        if line.startswith("+"):
+            calls.update(_CALL.findall(line, match.end() if match else 0))
+    targets = (sorted(explicit) + sorted(calls - explicit - _KEYWORDS))[:24]
+    return targets, (targets + sorted(fallback - set(targets)))[:24]
 
 
 def _excerpt(name, source, anchor, expanded):
@@ -92,10 +112,14 @@ def select(root, before, parts, role, lens, tree, expanded, *, allowed, read):
     anchors = [Path(name) for name in sorted(changed | named)[:64]]
     stems = {_stem(path) for path in anchors}
     parents = {path.parent for path in anchors} - {Path(".")}
-    symbols = set(_SYMBOL.findall(parts.get("diff", "")))
-    terms = sorted(symbols | {s for s in stems if len(s) >= 4 and s.isidentifier()})[:24]
-    references = _references(root, head, terms)
+    targets, terms = _terms(parts.get("diff", ""), prose, named, stems)
+    flags = [flag for name in terms for flag in ("-e", name)]
+    references = _matching_files(root, head, "-i", "-w", "-F", *flags) if terms else set()
     anchor = re.compile(r"\b(?:" + "|".join(map(re.escape, terms)) + r")\b", re.I) if terms else None
+    definition, definitions = None, set()
+    if targets:
+        definition = re.compile("^" + _DEFINITION + "(" + "|".join(targets) + ")([^a-zA-Z0-9_]|$)")
+        definitions = _matching_files(root, head, "-E", "-e", definition.pattern)
     order = _ORDER[lens or role]
     ranked = []
     for name, (meta, raw) in entries.items():
@@ -109,14 +133,15 @@ def select(root, before, parts, role, lens, tree, expanded, *, allowed, read):
             relation = 1
         if relation:
             rank = 2 * relation + 3 * (4 - order.index(kind))
-            ranked.append((name not in required, -rank, name, meta))
+            ranked.append((name not in required, raw not in definitions, -rank, name, meta))
 
     excerpts = []
     snapshot = dict(tree)
     limit = 10 if expanded else 5
-    for _optional, _rank, name, meta in sorted(ranked)[:2 * limit]:
+    for _optional, incidental, _rank, name, meta in sorted(ranked)[:2 * limit]:
         try:
-            entry = _excerpt(name, read(root, name, meta, snapshot.get(name)), anchor, expanded)
+            source = read(root, name, meta, snapshot.get(name))
+            entry = _excerpt(name, source, anchor if incidental else definition, expanded)
         except ValueError:
             entry = None
         if entry is not None:

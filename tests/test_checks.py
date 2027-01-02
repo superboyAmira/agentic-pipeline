@@ -187,6 +187,37 @@ class Checks(unittest.TestCase):
         self.assertEqual(review_facts(result), dict(exit_code=1, streams=dict(stdout=True, stderr=True),
                                                     format=dict(tool="black", clean=False)))
 
+    def test_gofmt_listing_observations_do_not_change_gates(self):
+        tool = self.root / "gofmt"
+        tool.write_text("#!/bin/sh\ncase \"$2\" in\n"
+                        "dirty) echo PRIVATE_PATH;;\nwarning) echo warning >&2;;\nerror) exit 2;;\nesac\n")
+        tool.chmod(0o755)
+        steps = [step(name, ["gofmt", "-l", name]) for name in ("clean", "dirty", "warning", "error")]
+        with patch.dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"]):
+            clean, dirty, warning, error = run_checks(self.root, {"steps": steps})["steps"]
+        self.assertEqual(review_facts(clean)["format"], dict(tool="gofmt", clean=True))
+        self.assertEqual(review_facts(dirty)["format"], dict(tool="gofmt", clean=False))
+        self.assertEqual(dirty["status"], "pass")
+        self.assertNotIn("PRIVATE_PATH", json.dumps(review_facts(dirty)))
+        for row in (warning, error):
+            self.assertNotIn("format", review_facts(row))
+        for streams in (dirty["streams"], warning["streams"], dict(stdout=None, stderr=None)):
+            with self.assertRaisesRegex(ValueError, "formatter"):
+                review_facts(dict(clean, streams=streams))
+
+    def test_gofmt_ignores_ambiguous_invocations(self):
+        tool = self.root / "gofmt"
+        tool.write_text("#!/bin/sh\nexit 0\n")
+        tool.chmod(0o755)
+        commands = ("gofmt -l . > /dev/null", "gofmt -l . 2>/dev/null", "gofmt -l . | cat",
+                    "gofmt -l -s .", "gofmt -l", "env gofmt -l .", "echo gofmt -l .", "./gofmt -l .",
+                    "gofmt -l 'main.go'", ["gofmt", "-l", "file name.go"])
+        for command in commands:
+            with self.subTest(command=command), patch.dict(os.environ, PATH=str(self.root) + ":" + os.environ["PATH"]):
+                row = run_checks(self.root, {"steps": [step("fmt", command)]})["steps"][0]
+                self.assertEqual(row["status"], "pass")
+                self.assertNotIn("format", review_facts(row))
+
     def test_mixed_streams_retain_test_inventory(self):
         (self.root / "test_mixed.py").write_text(
             "import unittest\nclass T(unittest.TestCase):\n    def test_case(self): print('diagnostic')\n")

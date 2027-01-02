@@ -10,6 +10,7 @@ from .settings import layers_digest
 METHODS = ("direct", "ready")
 PAGE_SIZE = 20000
 MAX_ITEMS = 32
+_REVIEW_PREFIX = "Act as the review sub-agent for this task.\n\n"
 _PREAMBLE_BYTES = 2048
 _COUNTERS = ("inputTokens", "outputTokens", "cachedInputTokens")
 _META = ("threadId", "parentThreadId", "latestRunId", "status", "pendingRequestCount",
@@ -168,10 +169,21 @@ def _thread(proof, ids, parent, runs):
     return items
 
 
-def _turn(items, run, parent, task, summary, *, incoming=None, ready=False, codex=False, expected_pages=()):
+def _turn(items, run, parent, task, summary, *, incoming=None, ready=False, codex=False, page_thread=None):
     """Check a closed activity grammar: one prompt, reads/markers, one answer, checkpoint."""
     if not isinstance(summary, str) or not items:
         return None
+    # Only the initial delegation can be wrapped. Page the exact native text.
+    first = items[0]
+    wrapped = codex and incoming is None and first.get("sha256") == sha(_REVIEW_PREFIX + task)
+    if wrapped:
+        task = _REVIEW_PREFIX + task
+    expected_pages = ()
+    if page_thread is not None:
+        if not codex or not opaque(first.get("messageId")):
+            return None
+        expected_pages = tuple(pages(task, page_thread, run,
+                                     {k: first[k] for k in ("position", "itemId", "messageId")}))
     # A settled empty turn can prove receipt of the prompt, never a verdict.
     empty = not summary.strip()
     try:
@@ -192,7 +204,7 @@ def _turn(items, run, parent, task, summary, *, incoming=None, ready=False, code
                               creationSource="mcp", senderThreadId=parent)
             else:
                 message, author, source, sender = (entry.get(k) for k in _ORIGIN)
-                if ready and (message is None or (author, source, sender) != ("agent", "mcp", parent)):
+                if (ready or wrapped) and (message is None or (author, source, sender) != ("agent", "mcp", parent)):
                     return None
                 if (message is not None and not opaque(message) or author not in (None, "agent")
                         or source not in (None, "mcp", "server") or sender not in (None, parent)):
@@ -342,19 +354,8 @@ def settle(db, job, details, host, reported, *, native):
                 or (details.get("observed") or {}).get("executedModel") != setup["executed"]):
             return None
         items = items[setup["count"]:]
-    incoming = binding.get("incoming")
-    codex = can_page(launch)
-    expected_pages = ()
-    if proof["truncated"]:
-        if not codex or not items:
-            return None
-        item = items[0]
-        if not opaque(item.get("messageId")):
-            return None
-        expected_pages = tuple(pages(launch["task"], ids["thread_id"], run,
-                                     {k: item[k] for k in ("position", "itemId", "messageId")}))
-    calls = _turn(items, run, parent, launch["task"], details["summary"], incoming=incoming,
-                  codex=codex, expected_pages=expected_pages)
+    calls = _turn(items, run, parent, launch["task"], details["summary"], incoming=binding.get("incoming"),
+                  codex=can_page(launch), page_thread=ids["thread_id"] if proof["truncated"] else None)
     if calls is None or not _tool_counts(reported, calls):
         return None
     return dict(reads=calls, activity=layers_digest(proof), submission=binding["submission"])

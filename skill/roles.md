@@ -122,8 +122,11 @@ mutate dispatch --host-workspace "$host_workspace" --role implementer \
   --item-id "$item" --file billing/retries.py --file tests/test_retries.py --capabilities "$caps"
 ```
 
-3. Check the receipt, including `request_id`, `agent_id`, `attempt`, files,
-   lens and access. For direct delivery pass the returned `launch` fields
+3. Check `request_id`, `agent_id`, role and applicable lens on each receipt.
+   For compact reviews inspect `review_packet_v1` and the returned `launch`
+   or `review_setup`. Full receipts also include `attempt`, `files` and
+   `access`. Check those fields when present and omit `--compact` at
+   reservation if you need them. For direct delivery pass the returned `launch` fields
    **unchanged** to `delegate_task`. If the host cannot insert the exact
    review JSON, follow [Review packets](#review-packets) before point 4.
    Add the scoped brief below only for non-review roles without `launch.task`.
@@ -282,12 +285,20 @@ Never reuse a writer, parent or another mandatory reviewer's identity.
 Use these commands on active packet steps 3 and 5 through 8 after the
 [workflow gates](workflow.md#implementation-and-review). Use the shell
 helpers in SKILL.md and actual host observations from points 1 and 2.
-The CLI never calls T3. Inspect the read-only preview first.
+The CLI never calls T3. Inspect the read-only preview first. Before
+reservation confirm the bound parent, actual submission arguments,
+native task and run IDs, settlement and whole-child activity will be
+available. Prefer `--compact --review-transport auto` for routine work.
+With auto, append `--exact-delegation` only if the adapter has verified
+exact task forwarding through `delegate_task`. That selects direct.
+Otherwise auto reserves READY, which requires a separate exact
+`t3_thread_send` on the same child. Stop if the host lacks that path.
+The CLI never infers support from the catalog or probes the host.
 
 ```bash
 ap review-next "$id"
-review_args=(--host-workspace "$host_workspace" --capabilities "$caps")
-mutate review-batch "${review_args[@]}"
+review_args=(--host-workspace "$host_workspace" --capabilities "$caps" --compact)
+mutate review-batch "${review_args[@]}" --review-transport auto
 ```
 
 Follow `next_action` and reconcile `unresolved` before reserving. If a
@@ -298,11 +309,17 @@ Check `retries` and decide any eligible carries
 before reserving. `missing` includes active attempts. `waiting` excludes
 them. Batch reserves independent packets up to capacity and can include
 permitted retries without a mandatory strategy. For a single reservation
-use `mutate review-prepare "${review_args[@]}" --role plan-review --lens scope`
+use `mutate review-prepare "${review_args[@]}" --review-transport auto --role plan-review --lens scope`
 or choose another required role, omitting `--lens` outside Step 3.
-Both default to verified direct delivery. Choose READY before reserving
-when needed. Lower-level `dispatch` needs an explicit `--review-transport`
-to select verified delivery. Keep old reservations on their original protocol.
+Batch, prepare and retry default to full output and verified direct
+delivery. Lower-level `dispatch` requires explicit `direct` or `ready`
+for verified delivery. Keep existing reservations on their original protocol.
+
+Compact requests retain IDs, role, lens, packet metadata and one complete
+submission, either `launch` for direct or `review_setup` for READY.
+For compact READY inspect the actual packet in `send.message` after
+successful setup ingestion, before sending. Omit `--compact` at reservation
+if the packet needs inspection before setup.
 
 Read stdout even on failure. Each member commits separately. Exit 1 with
 `failed`, `error` and `recovery` leaves earlier `requests` reserved.
@@ -311,7 +328,11 @@ After partial output or interruption run `ap review-next "$id"` and
 Submit only new entries in `requests`, once each. Empty means no launches.
 Never reconstruct a lost launch or repeat one with uncertain delivery.
 
-After settlement inspect `ap review-summary "$id"` for credited reports,
+After settlement use `ap review-summary "$id" --compact` for triage.
+It previews at most 512 characters per redacted report. If redacting a
+preview again would exceed the limit, it shows `[REDACTED]` instead.
+Both shortened and replaced previews carry `truncated:true`.
+Before adjudication read `ap review-summary "$id"` for credited reports,
 finding groups and decisions. `possible_duplicates` groups registered
 findings at the same path and line by case and whitespace normalized text.
 Inspect each issue, link duplicates explicitly and record each verdict.
@@ -321,20 +342,28 @@ Neither preview changes findings, decides a disposition or advances steps.
 
 For every plan, internal, external and fallback review, including Neon,
 check the bounded `review_packet_v1` and inspect the authorized material.
-A missing required packet blocks delegation. Prefer direct launch as in
-point 3. Deliver only the exact `launch.task` string. Never transcribe,
+A missing required packet blocks delegation. Deliver only the exact task
+in the selected [transport](#review-commands). Never transcribe,
 rewrite, reserialize, append text or substitute a file path. Reviewers
 must never use native file reads, shell, commands, tests, web or writes.
 No tools are permitted except [retrieving a truncated incoming packet](#verified-packet-delivery).
 Keep inputs stable and start all eligible reviews before waiting for results.
 
 Verified delivery automatically ranks unchanged tracked HEAD excerpts by
-role and lens, including entry points, contracts, callers, tests and usage.
+role and lens, favoring definitions for calls in added code and explicit
+plan references, including Go methods.
 Inspect actual coverage before sending. Optional neighbors may be omitted
 to preserve comparison space. Missing required plan sources and unsatisfied
 requests for context can block coverage. Check facts come from current,
 digest-verified evidence. They include exit code, stdout/stderr presence,
 inventory counts where available and recognized format or coverage results.
+Match named CLI steps to `checks.criteria` by step. Stream presence cannot
+establish exact output. The `gofmt -l` check recognizes only simple, unquoted
+paths without spaces, such as `gofmt -l .`. Exit zero and observed empty
+stdout and stderr prove clean. With exit zero and
+empty stderr, stdout means dirty even if the step passed. Redirection,
+extra flags, stderr or unknown streams leave cleanliness unknown.
+These facts do not change verification gates.
 Git diff whitespace, Black and Ruff format checks use exit status. Passing
 nonverbose `go test -cover` may report the range of observed statement
 coverage in basis points. Absent metrics are unknown. No raw logs or
@@ -352,8 +381,8 @@ and line numbers in the bound checkout, use
 
 ```sh
 ranges='[{"path":"cmd/report/main.go","first":12,"last":37},{"path":"tests/helper.go","first":5,"last":16}]'
-mutate review-prepare --host-workspace "$host_workspace" --role testing \
-  --capabilities "$caps" --review-context "$ranges"
+mutate review-prepare "${review_args[@]}" --review-transport auto \
+  --role testing --review-context "$ranges"
 ```
 
 Use 1 to 32 entries and at most 32 KiB of JSON. Each entry has exactly
@@ -367,16 +396,11 @@ The required `excerpts` section contains the requested entries in order
 with their exact `text`. Its contents are bound to the packet digest.
 No read or write permission is added.
 
-Evaluate only the assigned lens on the plan or changes. Explain unrelated
+Copy all 64 characters of this attempt's `reply.packet` into the verdict's
+`packet` field exactly. Evaluate only the assigned lens on the plan or changes. Explain unrelated
 unknowns separately in the summary. If missing evidence prevents a material
 judgment, include `context` in `missing` and explain the gap. A missing
 required section always prevents completion, including `excerpts`.
-
-Choose the transport at reservation. Pass `--review-transport direct` when
-the parent can provide the exact packet string to `delegate_task` in one
-turn. Use `--review-transport ready` when exact direct insertion is
-unavailable but a structured `t3_thread_send` can deliver the string.
-Both choices require the bound parent T3 thread and [transport evidence](#verified-packet-delivery).
 
 Direct delivery uses the exact returned `launch` object on a fresh child.
 For the READY transport, delegate the exact returned `review_setup`
@@ -501,9 +525,15 @@ execution ID. Its `executedModel` must agree with the receipt when present.
 2. After settlement, collect the whole child's `view:"activity"` from
    `afterPosition:-1`, following `nextPosition`. Reassemble truncated
    activity text for each item from its own ID and `nextTextOffset`.
-   Include every contiguous item starting at zero, up to 32. Compare
-   the original input to `launch.task` and the final reply to the
-   exact terminal `summary` string. The CLI builds `host.reviewActivityV2`
+   Include every contiguous item starting at zero, up to 32. Compare each
+   input with the actual submitted task or message and the final reply
+   with the exact terminal `summary` string. Only the first Codex delegation
+   (direct or READY setup) may have one native prefix
+   `Act as the review sub-agent for this task.` followed by two LF characters.
+   Wrapped input requires a nonempty `messageId`, `createdBy:"agent"`,
+   `creationSource:"mcp"` and the bound parent as `senderThreadId`.
+   Never add the prefix to submitted arguments or strip it from activity.
+   The later READY send must be bare. The CLI builds `host.reviewActivityV2`
    with the thread's `threadId`, `parentThreadId`, `latestRunId`,
    `status`, `pendingRequestCount`, `itemCount`, `runCount`,
    `settled`, `relationshipToParent`, `readOnly` (null when absent),
@@ -531,7 +561,8 @@ execution ID. Its `executedModel` must agree with the receipt when present.
      Only `t3-code.t3_thread_read` is allowed, with `threadId`, `itemId`,
      `maxCharsPerItem:20000` and, after page one, `textOffset` set to the
      preceding `nextTextOffset` in UTF-16 units. Require each page once
-     in order. Every `dynamic_tool` item must have the exact native JSON
+     in order, covering the complete native message including any direct
+     prefix. Every `dynamic_tool` item must have the exact native JSON
      text containing `toolName`, `input` and single-item `output`. The
      CLI checks the page hashes and positions. The reply declares
      `tools:["t3_thread_read"]` for paging or `tools:[]` on complete
@@ -550,13 +581,15 @@ Inspect each unsuccessful terminal attempt and its effects. If unresolved,
 use `mutate discard --request-id "$prior" --reason "$basis"` when warranted.
 Check `ap review-next "$id"` again. Older packet tasks without
 `review_retries_v1` have no per-cause retry record. Reserve the same role
-with `mutate review-prepare "${review_args[@]}" --role "$role"`, adding
+with `mutate review-prepare "${review_args[@]}" --review-transport auto --role "$role"`, adding
 `--lens "$lens"` for plan review. The aggregate retry cap still applies.
 Repeated blockers require a `--retry-reason` and new verified inputs.
 
 For tasks with `review_retries_v1`, use the matching prior `request_id`,
-`allowed`, `remaining`, `aggregate` and `missing` in `retries`. For example,
-after repeated direct delivery failures and with verified READY support, use
+`allowed`, `remaining`, `aggregate` and `missing` in `retries`. For missing
+source evidence, inspect and authorize new ranges before using
+`mutate review-retry "${review_args[@]}" --review-transport auto --request-id "$prior" --review-context "$ranges" --retry-reason "$basis"`.
+For repeated direct delivery failures with verified READY support, use
 
 ```bash
 mutate review-retry "${review_args[@]}" --request-id "$prior" \

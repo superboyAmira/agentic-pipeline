@@ -121,6 +121,10 @@ and `unresolved` with the host and recovery records. A failed `review-batch`
 can leave earlier reservations committed. Capture stdout even on exit 1.
 Reconcile those IDs before preparing more work. For verified delivery use
 the original [review-ingest phases](roles.md#verified-packet-delivery).
+Use the reserved `review_packet_v1.transport_v2` even if adapter support
+has changed. Compact READY returns only setup at reservation. A missing
+`launch` there is expected. Preserve native prefixes and all page text in
+memory for proof. Never edit a reply to correct a packet ID.
 Record every correlated setup settlement, even a reply other than `READY`.
 If activity is unavailable, submit only `receipt` and `arguments` with
 `--phase setup`. The command records identities and usage but returns an

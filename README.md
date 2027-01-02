@@ -304,9 +304,10 @@ Stop work before rollback. The installer checks the default product root
 for active group tasks across profiles. Supply `./install.sh rollback
 --registry-home "$product"` for a custom CLI `--home`, repeating the option
 for each additional root. Leave protected tasks on the current release
-through closure. Finish tasks with new review policies or evidence on a
-compatible release before downgrading. Rollback keeps registries, artifacts
-and working copies.
+through closure. Older readers can reject wrapped Codex activity and new
+`gofmt` facts. Finish affected tasks before downgrading or resume them on
+the matching CLI and skill release. Preserve registries, artifacts and
+working copies. Never strip evidence to make an old release accept it.
 
 Follow [the workflow](skill/workflow.md) for task creation, budgets, stage
 gates and local delivery. Apply task constraints, repository rules and CI,
@@ -348,10 +349,15 @@ Use the [parent shell helpers](skill/SKILL.md) with a bound T3 thread.
 Start Step 3 or a review step from 5 through 8, verify fully and build the
 [required index](skill/workflow.md#implementation-and-review) for 5 through 8.
 Inspect missing roles, retries and possible carries before reserving.
+Use the actual T3 checkout path and authorized capability catalog. Confirm
+the host exposes submitted arguments, native identities, settlement and
+complete child activity. For routine reviews use compact output and auto
+transport on `review-batch`, `review-prepare` and `review-retry`.
 
 ```bash
 ap review-next "$id"
-mutate review-batch --host-workspace "$host_workspace" --capabilities "$caps"
+mutate review-batch --host-workspace "$host_workspace" --capabilities "$caps" \
+  --compact --review-transport auto
 ```
 
 The [review commands](skill/roles.md#review-commands) reserve up to available
@@ -359,15 +365,20 @@ capacity. Use `review-prepare` for one role or lens. Each batch member commits
 separately. On exit 1 keep the returned `requests` and reconcile active IDs
 with `review-next` and T3. Never resend uncertain work.
 
-The parent inspects role-specific excerpts and verified check facts, then
-explicitly submits each exact launch to T3. Direct delivery is the default.
-Choose `--review-transport ready` at reservation if a separate send is
-needed. This retains the role on one clean child and costs two agent
-allowances. Reviewers have no tools except verified paging of their own
-explicitly truncated packet on eligible Codex routes. Use the
-[review-ingest phases](skill/roles.md#verified-packet-delivery) to bind
-actual submissions and whole-thread observations. Inspect
-`ap review-summary "$id"` and adjudicate findings individually.
+Defaults remain full output and direct delivery. With `auto`, add
+`--exact-delegation` only when the adapter can demonstrably forward the
+exact task to `delegate_task`. This selects direct delivery in one turn.
+Otherwise auto selects READY, which requires a clean dedicated child,
+an exact `t3_thread_send` and two agent allowances. The CLI never probes
+T3. Stop before reservation if the selected path is unavailable.
+
+Submit each returned `launch` or `review_setup` unchanged. Compact READY
+defers the packet until successful [setup ingestion](skill/roles.md#verified-packet-delivery).
+Inspect the [excerpts and check facts](skill/roles.md#review-packets) before
+delivering the packet. Only eligible Codex reviewers may page their own
+explicitly truncated input. Bind each submission and complete activity
+with `review-ingest`. Triage with `ap review-summary "$id" --compact` and
+read `ap review-summary "$id"` in full before adjudicating each finding.
 
 After disposition on packet tasks with `review_retries_v1`, use
 `review-retry` with the matching prior request ID from `review-next`.

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated": "2027-01-01",
+  "generated": "2027-01-02",
   "module": "agentic-pipeline",
   "documents": [
     {
@@ -90,6 +90,19 @@
       "title": "Review efficiency and evidence",
       "summary": "Verified packet delivery, retries, adaptive Step 5 review and boundary checks.",
       "related": [
+        "readme",
+        "workflow",
+        "roles",
+        "recovery"
+      ]
+    },
+    {
+      "id": "review-overhead-plan",
+      "path": "docs/plans/completed/20270102-review-overhead.md",
+      "title": "Reduce verified review overhead on T3",
+      "summary": "Native delegation proof, compact review commands, first-pass evidence and adaptive replay.",
+      "related": [
+        "review-efficiency-plan",
         "readme",
         "workflow",
         "roles",
